@@ -4,8 +4,9 @@
 //!
 //! A model being placed snaps to the open faces of the models already placed
 //! (see [`crate::connectors`]): a corridor's end onto another's, a door into a
-//! doorway. The best size match wins, then the nearest; faces something is
-//! already joined to are skipped, and holding Alt places without snapping.
+//! doorway. The best size match wins, then the nearest; openings another
+//! piece is joined to are skipped (for a door, those another door stands
+//! in), and holding Alt places without snapping.
 //!
 //! A selected object whose action moves it shows the path it moves along as
 //! a purple line, and so does every object its action sets moving, down the
@@ -28,7 +29,7 @@ use crate::app::viewport_tools::{
 };
 use crate::arena2::Arena2Library;
 use crate::arena2::RDB_BLOCK_SIDE;
-use crate::connectors::{fit, join_offset, OpenFace, Snap};
+use crate::connectors::{OpenFace, Snap};
 use crate::picking::{intersect_horizontal_plane, pick_object, PickOptions};
 use crate::render::{FrameRequest, RoomOutline};
 use crate::scene::OUTSIDE_CELL_TOLERANCE;
@@ -44,11 +45,6 @@ const GIZMO_RING_FACTOR: f32 = 0.8;
 const GIZMO_RING_SEGMENTS: usize = 48;
 /// Step, in degrees, rotation snaps to with grid lock on.
 const ROTATION_SNAP_DEGREES: f32 = 15.0;
-/// How far (world units, beyond the model's own size) a model being placed
-/// may jump to snap onto an open face.
-const SNAP_REACH: f32 = 3.0;
-/// Faces whose sizes differ by more than this (as a fraction) do not snap.
-const MAX_SNAP_MISMATCH: f32 = 0.6;
 /// Colour of the face a model being placed snaps to.
 const SNAP_FACE_COLOR: egui::Color32 = egui::Color32::from_rgb(90, 255, 140);
 /// Colour of the path a selected object's action moves it along.
@@ -735,128 +731,22 @@ impl RoomEditor {
         self.status_message = format!("Turning {degrees:.0}° around {axis:?}");
     }
 
-    /// Finds the best open face near `moving` (a model being placed) to snap it
-    /// to: an opening facing one of its own, or for a door a doorway. Faces
-    /// closest in size win, then the nearest. `None` if nothing is in reach.
+    /// Finds the best open face near `moving` (a model being placed) to snap
+    /// it to: see [`crate::connectors::find_snap`].
     fn find_snap(
         &mut self,
         moving: &SceneObject,
         door_slots: &crate::connectors::DoorSlots,
         library: &mut Arena2Library,
     ) -> Option<Snap> {
-        let SceneObjectKind::Model { model_id, .. } = moving.kind else { return None };
-        let local_faces = self.open_faces_of(model_id, library);
-        if local_faces.is_empty() {
-            return None;
-        }
-        let moving_rotation = moving.rotation();
-        let moving_faces: Vec<OpenFace> =
-            local_faces.iter().map(|face| face.transformed(moving_rotation, moving.position)).collect();
-        let size =
-            library.model(model_id).map_or(0.0, |mesh| (mesh.bounds_max - mesh.bounds_min).max_element());
-        let reach = SNAP_REACH + size * 0.5;
-
-        let mut best: Option<Snap> = None;
-        let mut consider = |snap: Snap| {
-            if snap.distance <= reach
-                && snap.mismatch <= MAX_SNAP_MISMATCH
-                && best.is_none_or(|best| snap.score(reach) < best.score(reach))
-            {
-                best = Some(snap);
-            }
-        };
-        let others: Vec<(usize, u32, Vec3, Quat)> = self
-            .scene
-            .objects
-            .iter()
-            .enumerate()
-            .filter(|(_, object)| object.visible)
-            .filter_map(|(index, object)| match object.kind {
-                SceneObjectKind::Model { model_id, .. } => {
-                    Some((index, model_id, object.position, object.rotation()))
-                }
-                _ => None,
-            })
-            .filter(|(_, _, position, _)| position.distance(moving.position) < reach + 40.0)
-            .collect();
-        // Every face nearby, by owner, to tell which faces something is already joined to.
-        let mut placed_faces: Vec<(usize, OpenFace)> = Vec::new();
-        for &(index, other_id, position, rotation) in &others {
-            let faces = self.open_faces_of(other_id, library);
-            placed_faces.extend(faces.iter().map(|face| (index, face.transformed(rotation, position))));
-        }
-        let taken = |owner: usize, face: &OpenFace| {
-            placed_faces
-                .iter()
-                .any(|(other, placed)| *other != owner && crate::connectors::occupies(placed, face))
-        };
-        for &(owner, other_id, position, rotation) in &others {
-            let fixed_faces = self.open_faces_of(other_id, library);
-            for fixed in fixed_faces.iter().map(|face| face.transformed(rotation, position)) {
-                if taken(owner, &fixed) {
-                    continue;
-                }
-                for face in &moving_faces {
-                    let Some(mismatch) = fit(face, &fixed) else { continue };
-                    let offset = match face.is_plug {
-                        true => crate::connectors::plug_offset(face, &fixed),
-                        false => match join_offset(face, &fixed) {
-                            Some(offset) => offset,
-                            None => continue,
-                        },
-                    };
-                    consider(Snap {
-                        position: moving.position + offset,
-                        rotation: None,
-                        face: fixed,
-                        mismatch,
-                        distance: offset.length(),
-                    });
-                }
-            }
-            // A door can also stand in a doorway inside the piece, where Daggerfall puts doors.
-            if let Some(plug) = local_faces.iter().find(|face| face.is_plug) {
-                for slot in door_slots.of(other_id) {
-                    let slot_rotation = rotation * slot.rotation;
-                    let slot_plug = slot.plug.transformed(rotation, position);
-                    // A doorway that already has a door in it is taken.
-                    if placed_faces
-                        .iter()
-                        .any(|(_, placed)| placed.is_plug && placed.center.distance(slot_plug.center) < 0.3)
-                    {
-                        continue;
-                    }
-                    let mut sizes = [plug.half_size.x, plug.half_size.y];
-                    let mut slot_sizes = [slot.plug.half_size.x, slot.plug.half_size.y];
-                    sizes.sort_by(f32::total_cmp);
-                    slot_sizes.sort_by(f32::total_cmp);
-                    let mismatch = ((sizes[0] - slot_sizes[0]).abs() + (sizes[1] - slot_sizes[1]).abs())
-                        / (slot_sizes[0] + slot_sizes[1]).max(0.01);
-                    let new_position = slot_plug.center - slot_rotation * plug.center;
-                    let current_middle = moving.position + moving_rotation * plug.center;
-                    consider(Snap {
-                        position: new_position,
-                        rotation: Some(slot_rotation),
-                        face: slot_plug,
-                        mismatch,
-                        distance: current_middle.distance(slot_plug.center),
-                    });
-                }
-            }
-        }
-        best
-    }
-
-    /// The open faces of model `model_id`, worked out once and remembered.
-    fn open_faces_of(&mut self, model_id: u32, library: &mut Arena2Library) -> std::sync::Arc<[OpenFace]> {
-        self.open_faces
-            .entry(model_id)
-            .or_insert_with(|| {
-                library
-                    .model(model_id)
-                    .map_or_else(|| Vec::new().into(), |mesh| crate::connectors::open_faces(&mesh).into())
-            })
-            .clone()
+        crate::connectors::find_snap(
+            moving,
+            &self.scene.objects,
+            |_| true,
+            door_slots,
+            library,
+            &mut self.open_faces,
+        )
     }
 
     /// Draws the path each selected object's action moves it along: where the

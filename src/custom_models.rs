@@ -73,6 +73,11 @@ pub struct ModelFile {
     pub name: String,
     /// The file it was imported from.
     pub source: String,
+    /// Whether it came in with an import of its own mod (the `.dfmod` file
+    /// `source`), rather than from a model file. Models saved before this was
+    /// noted have it false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_mod_import: bool,
     pub submeshes: Vec<SubmeshFile>,
 }
 
@@ -106,6 +111,8 @@ pub struct CustomModel {
     pub name: String,
     /// The file it was imported from.
     pub source: String,
+    /// Whether it came in with an import of its own mod (see [`ModelFile::from_mod_import`]).
+    pub from_mod_import: bool,
     pub mesh: Arc<ModelMesh>,
     /// The image of each material, by the texture key its sub-mesh uses.
     pub textures: Vec<(TextureKey, RgbaImage)>,
@@ -160,13 +167,15 @@ pub struct CustomModelLibrary {
     /// Where the models are kept; `None` if the system gives no data folder.
     folder: Option<PathBuf>,
     models: Vec<CustomModel>,
+    /// The highest id given out yet.
+    highest_id: u32,
 }
 
 impl CustomModelLibrary {
     /// Reads every model kept in `folder`. Models that cannot be read are
     /// left out; the problems are returned, to tell the user.
     pub fn open(folder: PathBuf) -> (Self, Vec<String>) {
-        let mut library = Self { folder: Some(folder.clone()), models: Vec::new() };
+        let mut library = Self { folder: Some(folder.clone()), models: Vec::new(), highest_id: 0 };
         let mut problems = Vec::new();
         let Ok(entries) = std::fs::read_dir(&folder) else { return (library, problems) };
         let mut paths: Vec<PathBuf> = entries
@@ -282,6 +291,31 @@ impl CustomModelLibrary {
         self.folder.as_ref().map(|folder| folder.join(CONVERSIONS_FOLDER))
     }
 
+    /// Adds a model made elsewhere (such as one of a Daggerfall Unity mod's),
+    /// called `name` and noted as coming from `source` (with an import of
+    /// that mod itself, if `from_mod_import`): its parts, and an image for
+    /// each. It gets an id of its own.
+    pub fn add_model(
+        &mut self,
+        name: &str,
+        source: &str,
+        from_mod_import: bool,
+        submeshes: Vec<SubmeshFile>,
+        images: Vec<RgbaImage>,
+    ) -> Result<CustomModel, String> {
+        let folder = self.folder.clone().ok_or("This system has no folder to keep imported models in")?;
+        std::fs::create_dir_all(&folder)
+            .map_err(|error| format!("Could not create '{}': {error}", folder.display()))?;
+        let id = self.new_id(&folder);
+        if id - FIRST_CUSTOM_MODEL_ID >= MAX_CUSTOM_TEXTURE_ARCHIVES {
+            return Err("No more models can be imported: the ids for their textures have run out".to_string());
+        }
+        let converted = Converted { submeshes, images, missing: Vec::new(), missing_material_file: None };
+        Ok(self
+            .save_converted(&folder, id, name.to_string(), source.to_string(), from_mod_import, converted)?
+            .model)
+    }
+
     /// Imports the model file at `path`, named after (and noted as imported
     /// from) the file `source`.
     fn import_as(&mut self, path: &Path, source: &Path) -> Result<ImportOutcome, String> {
@@ -312,7 +346,7 @@ impl CustomModelLibrary {
         let name = source
             .file_stem()
             .map_or_else(|| format!("Model {id}"), |stem| stem.to_string_lossy().into_owned());
-        self.save_converted(&folder, id, name, source.display().to_string(), converted)
+        self.save_converted(&folder, id, name, source.display().to_string(), false, converted)
     }
 
     /// Saves the model `converted` under `id` (in place of any model saved
@@ -323,10 +357,11 @@ impl CustomModelLibrary {
         id: u32,
         name: String,
         source: String,
+        from_mod_import: bool,
         converted: Converted,
     ) -> Result<ImportOutcome, String> {
         let Converted { submeshes, images, missing, missing_material_file } = converted;
-        let mut file = ModelFile { id, name, source, submeshes };
+        let mut file = ModelFile { id, name, source, from_mod_import, submeshes };
         for (index, (submesh, image)) in file.submeshes.iter_mut().zip(&images).enumerate() {
             submesh.texture = texture_file_name(id, index);
             save_image(&folder.join(&submesh.texture), image)?;
@@ -368,7 +403,14 @@ impl CustomModelLibrary {
         let is_obj = source.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("obj"));
         if is_obj && source.is_file() {
             let converted = convert_obj(&source, Some(materials))?;
-            return self.save_converted(&folder, id, model.name, model.source, converted);
+            return self.save_converted(
+                &folder,
+                id,
+                model.name,
+                model.source,
+                model.from_mod_import,
+                converted,
+            );
         }
         self.set_materials_by_name(&folder, id, materials)
     }
@@ -433,13 +475,18 @@ impl CustomModelLibrary {
     }
 
     /// An id no model in the library or file in `folder` uses yet.
-    fn new_id(&self, folder: &Path) -> u32 {
-        let saved =
-            std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|entry| {
+    fn new_id(&mut self, folder: &Path) -> u32 {
+        // The folder is read once; after that the highest id given out is remembered.
+        if self.highest_id == 0 {
+            let saved = std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|entry| {
                 entry.file_name().to_string_lossy().split('_').next()?.parse::<u32>().ok()
             });
-        let highest = self.models.iter().map(|model| model.id).chain(saved).max().unwrap_or(0);
-        highest.max(FIRST_CUSTOM_MODEL_ID - 1) + 1
+            self.highest_id = saved.max().unwrap_or(0);
+        }
+        let highest = self.models.iter().map(|model| model.id).max().unwrap_or(0);
+        let id = highest.max(self.highest_id).max(FIRST_CUSTOM_MODEL_ID - 1) + 1;
+        self.highest_id = id;
+        id
     }
 }
 
@@ -471,6 +518,7 @@ fn read_model(path: &Path) -> Result<CustomModel, String> {
         id: file.id,
         name: file.name,
         source: file.source,
+        from_mod_import: file.from_mod_import,
         mesh: Arc::new(mesh),
         textures,
         files,
@@ -495,7 +543,7 @@ fn colour_only_materials(file: &ModelFile) -> Vec<String> {
 }
 
 /// Saves `image` as a PNG file at `path`.
-fn save_image(path: &Path, image: &RgbaImage) -> Result<(), String> {
+pub(crate) fn save_image(path: &Path, image: &RgbaImage) -> Result<(), String> {
     image::save_buffer(path, &image.pixels, image.width, image.height, image::ColorType::Rgba8)
         .map_err(|error| format!("Could not save '{}': {error}", path.display()))
 }
@@ -711,7 +759,7 @@ fn material_image(
 }
 
 /// Reads the texture image at `path`.
-fn read_image(path: &Path) -> Result<RgbaImage, String> {
+pub(crate) fn read_image(path: &Path) -> Result<RgbaImage, String> {
     let image = image::open(path)
         .map_err(|error| format!("Could not read the texture '{}': {error}", path.display()))?
         .to_rgba8();
@@ -719,7 +767,7 @@ fn read_image(path: &Path) -> Result<RgbaImage, String> {
 }
 
 /// A plain image of `colour` (red, green and blue from 0 to 1, as an image has them).
-fn colour_image(colour: [f32; 3]) -> RgbaImage {
+pub(crate) fn colour_image(colour: [f32; 3]) -> RgbaImage {
     let pixel = colour.map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
     let pixels = (0..COLOUR_TEXTURE_SIDE * COLOUR_TEXTURE_SIDE)
         .flat_map(|_| [pixel[0], pixel[1], pixel[2], 255])
@@ -1467,6 +1515,39 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         assert!(reopened.get(id).unwrap().parts[0].textured);
         assert!(library.set_texture(id, Some(3), &image).is_err());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn notes_the_models_that_came_in_with_their_own_mods_import() {
+        let folder = test_folder("mod_import");
+        let source = write_sample(&folder);
+        let store = folder.join("store");
+        let (mut library, _) = CustomModelLibrary::open(store.clone());
+        let obj = library.import(&source).unwrap().model;
+        assert!(!obj.from_mod_import);
+        let saved = std::fs::read_to_string(store.join(model_file_name(obj.id))).unwrap();
+        assert!(!saved.contains("from_mod_import"), "files of other models stay as they were");
+        let file: ModelFile = serde_json::from_str(&saved).unwrap();
+        let images = vec![colour_image([0.8, 0.4, 0.2]); file.submeshes.len()];
+
+        // One of a mod imported, and one of another mod brought in for a third mod's cells.
+        let pack = "C:/Mods/rmb resource pack.dfmod";
+        let own = library.add_model(
+            "52339 (RMB Resource Pack)",
+            pack,
+            true,
+            file.submeshes.clone(),
+            images.clone(),
+        );
+        let lent = library.add_model("7 (Other)", "C:/Mods/other.dfmod", false, file.submeshes, images);
+        let (own, lent) = (own.unwrap().id, lent.unwrap().id);
+        let (reopened, problems) = CustomModelLibrary::open(store);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(reopened.get(own).unwrap().from_mod_import);
+        assert!(!reopened.get(lent).unwrap().from_mod_import);
+        assert!(!reopened.get(obj.id).unwrap().from_mod_import);
+        assert_eq!(crate::dfmod::borrowed::imported_mods(reopened.models()), [PathBuf::from(pack)]);
         let _ = std::fs::remove_dir_all(&folder);
     }
 

@@ -83,7 +83,7 @@ pub enum LocationType {
 }
 
 impl LocationType {
-    const ALL: [Self; 15] = [
+    pub const ALL: [Self; 15] = [
         Self::City,
         Self::Hamlet,
         Self::Village,

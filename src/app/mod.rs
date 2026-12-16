@@ -6,9 +6,16 @@
 //! running a full room editor; edits made there are copied back into the
 //! dungeon view.
 //!
-//! Rooms and dungeons from Daggerfall open read-only. Trying to change one
-//! offers to copy it into the [`Project`], where it can be edited, renamed and
-//! saved in a `.ddm` project file.
+//! Settlements work the same way: double-clicking a cell of a settlement in
+//! the [`ExteriorView`] opens it in a cell window of its own, whose edits show
+//! in the settlement as soon as each is made.
+//!
+//! Rooms, dungeons, settlements and outdoor cells from Daggerfall open
+//! read-only. Trying to change one offers to copy it into the [`Project`],
+//! where it can be edited, renamed and saved in a `.ddm` project file. A
+//! Daggerfall cell changed in a dungeon's or settlement's cell window is
+//! copied for that dungeon or settlement, which is copied first if it is
+//! Daggerfall's own too.
 
 mod arena2_prompt;
 mod dungeon_browser;
@@ -18,6 +25,7 @@ mod export_window;
 mod exterior_view;
 mod interior_view;
 mod kept_texture;
+mod mod_import_window;
 mod playtest_ui;
 mod project_panel;
 mod room_browser;
@@ -42,7 +50,7 @@ use crate::dungeon_textures::{DungeonIdentity, TextureMode, TextureSetting};
 use crate::prefabs::PrefabLibrary;
 use crate::project::{
     CellCategory, DungeonLocation, ItemId, Project, ProjectDungeon, ProjectDungeonRoom, ProjectEntry,
-    ProjectRoom, PROJECT_FILE_EXTENSION,
+    ProjectOutdoorCell, ProjectRoom, ProjectSettlement, PROJECT_FILE_EXTENSION,
 };
 use crate::render::{RoomOutline, SceneRenderer};
 use crate::scene::Scene;
@@ -68,6 +76,8 @@ const CUSTOM_NAMES_STORAGE_KEY: &str = "custom_names";
 const PREFABS_STORAGE_KEY: &str = "prefabs";
 /// Folder of the application's data the user's imported models are kept in.
 const CUSTOM_MODELS_FOLDER: &str = "custom_models";
+/// Folder (in the application's data) the images imported from mods are kept in.
+const IMPORTED_IMAGES_FOLDER: &str = "imported_images";
 /// Storage key of the openings Daggerfall's dungeons leave open, learned from the game data.
 const OPENINGS_STORAGE_KEY: &str = "openings_left_open";
 /// Storage key of the export window's settings (folders, Unity editor, platforms).
@@ -87,7 +97,7 @@ const BLENDER_STORAGE_KEY: &str = "blender_program";
 /// How long the pointer must rest on something before its explanation appears.
 const TOOLTIP_DELAY_SECONDS: f32 = 0.5;
 /// Name shown in window titles.
-const APPLICATION_NAME: &str = "Daggerfall Dungeon Maker";
+pub(crate) const APPLICATION_NAME: &str = "Daggerfall Dungeon Maker";
 /// Name of a project that has not been saved yet.
 const UNTITLED_PROJECT_NAME: &str = "Untitled project";
 /// Initial size of a room editor window, in points.
@@ -137,6 +147,84 @@ struct RoomWindow {
     show_controls_window: bool,
 }
 
+/// What a settlement's or outdoor cell's properties look up outside its view.
+struct ExteriorLookups {
+    /// The dungeon under the settlement shown, by index in the library's dungeon list.
+    dungeon: Option<usize>,
+    /// For one of Daggerfall's cells: the locations using it, as indices into the location list.
+    used_in: Vec<usize>,
+    /// The dungeons under those locations, by index in the dungeon list.
+    cell_dungeons: Vec<usize>,
+    /// For a project cell: the project settlements using it.
+    project_cell_users: Vec<String>,
+}
+
+impl ExteriorLookups {
+    /// What the view of `subject` looks up.
+    fn of(
+        subject: &ExteriorSubject,
+        project: &Project,
+        outdoor_usage: &HashMap<String, Vec<usize>>,
+        dungeon_under: &HashMap<(usize, u16), usize>,
+        locations: &[crate::arena2::LocationDefinition],
+        dungeons: &[DungeonDefinition],
+    ) -> Self {
+        let under = |location: &crate::arena2::LocationDefinition| {
+            dungeon_under.get(&(location.region_index, location.location_id)).copied()
+        };
+        let dungeon = match subject {
+            ExteriorSubject::Settlement(index) => locations.get(*index).and_then(under),
+            ExteriorSubject::Project(id) => project
+                .settlement(*id)
+                .and_then(|settlement| settlement.location.dungeon.as_ref())
+                .and_then(|reference| dungeons.iter().position(|dungeon| reference.is(dungeon))),
+            ExteriorSubject::Cell(_) | ExteriorSubject::ProjectCell(_) => None,
+        };
+        let used_in = match subject {
+            ExteriorSubject::Cell(name) => outdoor_usage.get(name).cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        // The dungeons under the locations built with the cell shown.
+        let cell_dungeons =
+            used_in.iter().filter_map(|&location| locations.get(location).and_then(under)).collect();
+        let project_cell_users = match subject {
+            ExteriorSubject::ProjectCell(id) => {
+                project.settlements_using(*id).into_iter().map(str::to_string).collect()
+            }
+            _ => Vec::new(),
+        };
+        Self { dungeon, used_in, cell_dungeons, project_cell_users }
+    }
+
+    /// The dungeons under the locations using the cell, with their names, and
+    /// the names of the settlements using it, as the properties list them.
+    fn named<'lookups>(
+        &'lookups self,
+        dungeons: &'lookups [DungeonDefinition],
+    ) -> (Vec<(usize, &'lookups str)>, Vec<&'lookups str>) {
+        let cell_dungeons = self
+            .cell_dungeons
+            .iter()
+            .filter_map(|&index| Some((index, dungeons.get(index)?.name.as_str())))
+            .collect();
+        (cell_dungeons, self.project_cell_users.iter().map(String::as_str).collect())
+    }
+}
+
+/// A cell of the settlement in the main window, shown in its own operating
+/// system window: edited if it is a project cell, read-only if it is Daggerfall's.
+struct CellWindow {
+    viewport_id: egui::ViewportId,
+    view: ExteriorView,
+    /// The square of the settlement the cell fills.
+    square: usize,
+    /// The cell's data and land the settlement was last drawn with, to draw
+    /// it again once a change is finished.
+    drawn: Option<(crate::arena2::RmbData, crate::land::LandShape)>,
+    /// Cleared when the user closes the window.
+    is_open: bool,
+}
+
 /// What the user tried to change that comes from Daggerfall, so what a copy is made of.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum CopySubject {
@@ -148,6 +236,14 @@ enum CopySubject {
     DungeonAndRoom,
     /// A Daggerfall room in a project dungeon: copy the room for that dungeon.
     RoomInDungeon,
+    /// A Daggerfall outdoor cell open on its own: copy the cell.
+    OutdoorCell,
+    /// The squares of a Daggerfall settlement: copy the settlement.
+    Settlement,
+    /// A cell of a Daggerfall settlement, in its window: copy the settlement and the cell.
+    SettlementAndCell,
+    /// A Daggerfall cell of a project settlement, in its window: copy the cell for that settlement.
+    CellInSettlement,
 }
 
 /// The "You cannot edit … from Daggerfall" question, shown after the user tried to change one.
@@ -207,6 +303,10 @@ pub struct DungeonMakerApp {
     prefabs: PrefabLibrary,
     /// The models the user imported, kept in the application's data folder.
     custom_models: CustomModelLibrary,
+    /// Images imported from Daggerfall Unity mods, for archives Daggerfall does not have.
+    imported_images: crate::imported_images::ImportedImages,
+    /// A Daggerfall Unity mod being imported (File > Import Daggerfall Unity mod…).
+    mod_import: Option<Box<mod_import_window::ModImportWindow>>,
     /// The Blender program the user chose to convert `.blend` files with,
     /// saved with the settings; `None` to look for Blender where it is
     /// usually installed.
@@ -225,7 +325,9 @@ pub struct DungeonMakerApp {
     /// What the workspace shows; `None` when it is empty.
     opened_item: Option<OpenedItem>,
     room_windows: Vec<RoomWindow>,
-    /// Counter used to give every room window a unique id.
+    /// The cell of the open settlement shown in a window of its own, if one is.
+    cell_window: Option<Box<CellWindow>>,
+    /// Counter used to give every room and cell window a unique id.
     next_room_window_number: u64,
     arena2_prompt: Arena2Prompt,
     room_browser: RoomBrowser,
@@ -301,9 +403,18 @@ impl DungeonMakerApp {
             }
             None => PrefabLibrary::default(),
         };
-        let (custom_models, model_problems) = match eframe::storage_dir(APPLICATION_NAME) {
+        let (custom_models, mut model_problems) = match eframe::storage_dir(APPLICATION_NAME) {
             Some(folder) => CustomModelLibrary::open(folder.join(CUSTOM_MODELS_FOLDER)),
             None => (CustomModelLibrary::default(), Vec::new()),
+        };
+        let imported_images = match eframe::storage_dir(APPLICATION_NAME) {
+            Some(folder) => {
+                let (images, problems) =
+                    crate::imported_images::ImportedImages::open(folder.join(IMPORTED_IMAGES_FOLDER));
+                model_problems.extend(problems);
+                images
+            }
+            None => crate::imported_images::ImportedImages::default(),
         };
 
         let mut project_panel = ProjectPanel::default();
@@ -334,6 +445,8 @@ impl DungeonMakerApp {
             custom_names,
             prefabs,
             custom_models,
+            imported_images,
+            mod_import: None,
             blender_program: stored_string(BLENDER_STORAGE_KEY)
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from),
@@ -344,6 +457,7 @@ impl DungeonMakerApp {
             workspace: Workspace::Empty,
             opened_item: None,
             room_windows: Vec::new(),
+            cell_window: None,
             next_room_window_number: 0,
             arena2_prompt: Arena2Prompt::new(true, saved_folder.as_deref()),
             room_browser: RoomBrowser::default(),
@@ -453,7 +567,11 @@ impl DungeonMakerApp {
                 self.list_outdoor_cells(&mut library);
                 // The user's own models show as if they were Daggerfall's.
                 self.custom_models.register(&mut library);
+                self.imported_images.register(&mut library);
                 self.catalog = AssetCatalog::build(&mut library);
+                self.catalog.add_imported_flats(
+                    self.imported_images.images().iter().map(|(&key, image)| (key, image.source.as_str())),
+                );
                 self.start_learning_openings(&library);
                 self.status_message = format!("Loaded game data from {}", folder.display());
                 self.library = Some(library);
@@ -521,6 +639,96 @@ impl DungeonMakerApp {
                 self.unity_folder = Some(folder);
             }
             Err(error) => log::warn!("could not read Daggerfall Unity's text: {error}"),
+        }
+    }
+
+    /// Asks for a Daggerfall Unity mod (`.dfmod`) and opens the window to
+    /// choose what of it to bring into the project.
+    fn choose_mod_to_import(&mut self) {
+        if self.library.is_none() {
+            self.error_message =
+                Some("Choose your ARENA2 folder first: a mod's cells are read with the game data.".into());
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Import a Daggerfall Unity mod")
+            .add_filter("Daggerfall Unity mod", &["dfmod"]);
+        // Where Daggerfall Unity keeps its mods, if it is known.
+        if let Some(mods) = self
+            .unity_folder
+            .as_ref()
+            .map(|folder| folder.join("DaggerfallUnity_Data").join("StreamingAssets").join("Mods"))
+            .filter(|folder| folder.is_dir())
+        {
+            dialog = dialog.set_directory(mods);
+        }
+        let Some(path) = dialog.pick_file() else { return };
+        let Some(library) = self.library.as_ref() else { return };
+        match crate::dfmod::ModArchive::open(&path) {
+            Ok(archive) => {
+                self.status_message = format!("Opened the mod {}: choose what to bring in", archive.title);
+                self.mod_import = Some(Box::new(mod_import_window::ModImportWindow::new(
+                    archive,
+                    library,
+                    &self.custom_models,
+                )));
+            }
+            Err(error) => self.error_message = Some(format!("Could not open the mod: {error}")),
+        }
+    }
+
+    /// Draws the window of a mod being imported, and brings in what was chosen.
+    fn show_mod_import(&mut self, context: &egui::Context) {
+        let Some(mut window) = self.mod_import.take() else { return };
+        match window.show(context) {
+            None => self.mod_import = Some(window),
+            Some(mod_import_window::ModImportAction::Cancel) => {}
+            Some(mod_import_window::ModImportAction::Import) => {
+                let Some(library) = self.library.as_mut() else { return };
+                let choice = window.final_choice();
+                let report = crate::dfmod::import::import(
+                    &window.archive,
+                    &window.contents,
+                    &choice,
+                    window.borrowed(),
+                    crate::dfmod::import::ImportTargets {
+                        project: &mut self.project,
+                        library,
+                        models: &mut self.custom_models,
+                        images: &mut self.imported_images,
+                    },
+                );
+                for model in &report.models {
+                    self.refresh_custom_model(model);
+                    self.custom_names.set_model_name(model.id, &model.name);
+                }
+                // The project's outdoor cells are read from the game data by their names.
+                self.register_project_cells();
+                self.catalog.add_imported_flats(
+                    self.imported_images.images().iter().map(|(&key, image)| (key, image.source.as_str())),
+                );
+                self.status_message =
+                    format!("Brought in from {}: {}", window.archive.title, report.summary());
+                let mut messages = Vec::new();
+                if !report.problems.is_empty() {
+                    messages.push(format!(
+                        "Some of {} could not be brought in:\n{}",
+                        window.archive.title,
+                        report.problems.join("\n")
+                    ));
+                }
+                if !report.notes.is_empty() {
+                    messages.push(format!("To look at:\n{}", report.notes.join("\n")));
+                }
+                if !messages.is_empty() {
+                    self.error_message = Some(format!(
+                        "Brought in {} from {}.\n\n{}",
+                        report.summary(),
+                        window.archive.title,
+                        messages.join("\n\n")
+                    ));
+                }
+            }
         }
     }
 
@@ -889,8 +1097,103 @@ impl DungeonMakerApp {
                 );
                 self.show_dungeon(view, problems, OpenedItem::Project(id));
             }
+            Some(ProjectEntry::Settlement(_)) => self.open_project_settlement(id),
+            Some(ProjectEntry::OutdoorCell(cell)) => {
+                let view = ExteriorView::project_cell(&cell, library);
+                self.status_message = format!("Opened {}", cell.name);
+                self.show_exterior(view, Vec::new(), OpenedItem::Project(id));
+            }
             _ => {}
         }
+    }
+
+    /// Opens the project settlement `id` in the main window.
+    fn open_project_settlement(&mut self, id: ItemId) {
+        if let Some((view, problems)) = self.load_project_settlement(id) {
+            self.show_exterior(view, problems, OpenedItem::Project(id));
+        }
+    }
+
+    /// The project settlement `id` loaded into a view: drawn as the location
+    /// the game would make of it, in the climate of its spot (or, not placed
+    /// yet, of the location it was copied from).
+    fn load_project_settlement(&mut self, id: ItemId) -> Option<(ExteriorView, Vec<String>)> {
+        let settlement = self.project.settlement(id)?.clone();
+        let library = self.library.as_mut()?;
+        let world = library.world_map();
+        let locations = library.locations();
+        let location = crate::settlement::location_of(&settlement, world.as_deref(), &locations);
+        let placed = settlement.location.map_pixel.is_some() || settlement.location.replaces.is_some();
+        let climate_spot = match placed {
+            true => Some(location.map_pixel),
+            false => settlement.based_on.as_ref().and_then(|original| {
+                locations
+                    .iter()
+                    .find(|location| original.is_location(location))
+                    .map(|location| location.map_pixel)
+            }),
+        };
+        let climate = climate_spot
+            .and_then(|pixel| world.as_deref()?.location_climate_at(pixel))
+            .map_or(Climate::DEFAULT, Climate::from_value);
+        let references = library.references();
+        let namer = BuildingNamer { unity: self.unity_text.as_deref(), references: &references };
+        Some(ExteriorView::project_settlement(&settlement, location, climate, &namer, library))
+    }
+
+    /// Makes the project settlement `settlement` (by its id) as the user
+    /// changed it, and shows it so, keeping how the view looked. Named
+    /// buildings of new cells get a place in its list of buildings, so they
+    /// have names in the game.
+    fn apply_settlement_edit(&mut self, mut settlement: ProjectSettlement) {
+        let id = settlement.id;
+        // Only its land changed: the view already shows it, so it is only kept.
+        // (The same settlement again is drawn again, as after one of its cells changed.)
+        if let Some(existing) = self.project.settlement_mut(id) {
+            let same_but_land =
+                ProjectSettlement { land: existing.land.clone(), ..settlement.clone() } == *existing;
+            if same_but_land && existing.land != settlement.land {
+                existing.land = settlement.land;
+                self.status_message = format!("Shaped the land of {}", existing.name);
+                return;
+            }
+        }
+        // Only outdoor cells fill squares (anything of the project can be dragged onto one).
+        let not_cells = settlement
+            .cells
+            .iter()
+            .filter_map(|cell| cell.cell)
+            .any(|cell_id| self.project.outdoor_cell(cell_id).is_none());
+        if not_cells {
+            self.status_message = "Only outdoor cells can fill a square of a settlement".to_string();
+            return;
+        }
+        // Its own outdoor cells are read as Daggerfall's are.
+        self.register_project_cells();
+        if let Some(library) = self.library.as_mut() {
+            let blocks: Vec<Option<crate::arena2::RmbBlock>> = settlement
+                .cells
+                .iter()
+                .map(|cell| match cell.block_name.is_empty() {
+                    true => None,
+                    false => library.rmb_block(&cell.block_name).ok(),
+                })
+                .collect();
+            let blocks: Vec<Option<&crate::arena2::RmbBlock>> = blocks.iter().map(Option::as_ref).collect();
+            crate::settlement::fit_buildings(&mut settlement, &blocks);
+        }
+        let name = settlement.name.clone();
+        let Some(existing) = self.project.settlement_mut(id) else { return };
+        *existing = settlement;
+        let Some((mut view, problems)) = self.load_project_settlement(id) else { return };
+        if let (Workspace::Exterior(old), Some(library)) = (&mut self.workspace, self.library.as_mut()) {
+            if old.project_id() == Some(id) {
+                view.keep_view_of(old, library);
+            }
+        }
+        self.show_exterior(view, problems, OpenedItem::Project(id));
+        self.follow_cell_window();
+        self.status_message = format!("Changed {name}");
     }
 
     /// Gives project dungeon `id` the location type and entrance of the
@@ -972,7 +1275,9 @@ impl DungeonMakerApp {
     /// Replaces the main window's workspace, which now shows `item`.
     ///
     /// Changes to the project item that was open are stored in the project
-    /// first. Room windows belong to the old workspace, so they are closed.
+    /// first. Room windows belong to the old workspace, so they are closed;
+    /// so is the cell window, unless the same settlement is shown again (after
+    /// a change to it).
     fn set_workspace(&mut self, workspace: Workspace, item: Option<OpenedItem>) {
         self.store_workspace_changes();
         if let Some(render_state) = self.render_state.as_ref() {
@@ -985,15 +1290,105 @@ impl DungeonMakerApp {
             }
         }
         self.close_room_windows();
+        if item.is_none() || item != self.opened_item {
+            self.close_cell_window();
+        }
+        // Only a question asked in the cell window still open is still to be answered.
+        let cell_window = self.cell_window.as_ref().map(|window| window.viewport_id);
+        if self.copy_prompt.is_some_and(|prompt| prompt.viewport.is_none() || prompt.viewport != cell_window)
+        {
+            self.copy_prompt = None;
+        }
         self.workspace = workspace;
         self.opened_item = item;
-        self.copy_prompt = None;
     }
 
     /// Closes the workspace and every room window.
     fn close_everything(&mut self) {
         self.set_workspace(Workspace::Empty, None);
         self.close_interior_window();
+    }
+
+    /// Closes the cell window, if one is open, releasing its GPU images.
+    fn close_cell_window(&mut self) {
+        if let Some(mut window) = self.cell_window.take() {
+            if let Some(render_state) = self.render_state.as_ref() {
+                window.view.release(render_state);
+            }
+        }
+    }
+
+    /// Opens the cell filling `square` of the settlement open in the main
+    /// window in a window of its own: editable if it is a project cell,
+    /// read-only (offering a copy when changed) if it is Daggerfall's. It is
+    /// drawn in the settlement's climate and season.
+    ///
+    /// Only one cell window is open at a time; its edits are stored in the
+    /// project as they are made, and the settlement is drawn again after each.
+    fn open_cell_window(&mut self, context: &egui::Context, square: usize) {
+        if let Some(window) = self.cell_window.as_ref().filter(|window| window.square == square) {
+            context.send_viewport_cmd_to(window.viewport_id, egui::ViewportCommand::Focus);
+            return;
+        }
+        self.close_cell_window();
+        let (Workspace::Exterior(settlement), Some(library)) = (&self.workspace, self.library.as_mut())
+        else {
+            return;
+        };
+        let Some(block_name) = settlement.square_cell(square).map(str::to_string) else { return };
+        let (climate, season) = (settlement.climate(), settlement.season());
+        let settlement_name = settlement.title.clone();
+        // A project settlement's square names the project cell filling it.
+        let project_cell = match self.opened_item {
+            Some(OpenedItem::Project(id)) => {
+                self.project.settlement(id).and_then(|settlement| settlement.cells.get(square)?.cell)
+            }
+            _ => None,
+        };
+        let mut view = match project_cell.and_then(|id| self.project.outdoor_cell(id)) {
+            Some(cell) => ExteriorView::project_cell(cell, library),
+            None => {
+                let (view, problems) = ExteriorView::cell(&block_name, library);
+                if !problems.is_empty() {
+                    self.error_message = Some(problems.join("\n"));
+                    return;
+                }
+                view
+            }
+        };
+        view.show_in(climate, season, library);
+        view.set_shown_in(Some(settlement_name.clone()));
+        let window_number = self.next_room_window_number;
+        self.next_room_window_number += 1;
+        self.status_message = format!("Opened {} of {settlement_name} in a new window", view.title);
+        self.cell_window = Some(Box::new(CellWindow {
+            viewport_id: egui::ViewportId::from_hash_of(("cell_window", window_number)),
+            drawn: view.edited_cell().map(|cell| (cell.data.clone(), cell.land.clone())),
+            view,
+            square,
+            is_open: true,
+        }));
+    }
+
+    /// After the settlement open in the main window changed: the cell window
+    /// follows its cell to the square it moved to, and closes if the cell is
+    /// no longer in the settlement.
+    fn follow_cell_window(&mut self) {
+        let Some(window) = self.cell_window.as_mut() else { return };
+        let Workspace::Exterior(settlement) = &self.workspace else { return };
+        let shown = match &window.view.subject {
+            ExteriorSubject::ProjectCell(id) => Some(crate::project::outdoor_block_name(*id)),
+            ExteriorSubject::Cell(name) => Some(name.clone()),
+            _ => None,
+        };
+        let fills = |square: usize| shown.is_some() && settlement.square_cell(square) == shown.as_deref();
+        if fills(window.square) {
+            return;
+        }
+        match (0..settlement.square_count()).find(|&square| fills(square)) {
+            Some(square) => window.square = square,
+            None => self.close_cell_window(),
+        }
     }
 
     /// Closes every room window, releasing their GPU images.
@@ -1015,7 +1410,7 @@ impl DungeonMakerApp {
     /// Copies the open project room's or dungeon's edits into the project.
     fn store_workspace_changes(&mut self) {
         let Some(OpenedItem::Project(id)) = self.opened_item else { return };
-        match &self.workspace {
+        match &mut self.workspace {
             Workspace::Room(editor) => {
                 if let Some(room) = self.project.room_mut(id) {
                     if room.objects != editor.scene.objects {
@@ -1031,7 +1426,44 @@ impl DungeonMakerApp {
                     view.store_edited_rooms(&mut self.project);
                 }
             }
-            Workspace::Exterior(_) | Workspace::Interior(_) | Workspace::Empty => {}
+            Workspace::Exterior(view) => {
+                // A project outdoor cell's edits, every frame. A name typed in its
+                // properties goes to the project; one given in the project panel to the view.
+                let rename = view.take_cell_rename();
+                if let (Some(edited), Some(cell)) = (view.edited_cell(), self.project.outdoor_cell_mut(id)) {
+                    if cell.data != edited.data {
+                        cell.data = edited.data.clone();
+                    }
+                    if cell.land != edited.land {
+                        cell.land = edited.land.clone();
+                    }
+                    if let Some(name) = rename {
+                        cell.name = name;
+                    }
+                    let name = cell.name.clone();
+                    view.set_cell_name(&name);
+                }
+            }
+            Workspace::Interior(_) | Workspace::Empty => {}
+        }
+    }
+
+    /// The project outdoor cell whose block name is `block_name`, if one is.
+    fn project_cell_named(&self, block_name: &str) -> Option<ItemId> {
+        self.project
+            .outdoor_cells()
+            .into_iter()
+            .find(|cell| cell.block_name() == block_name)
+            .map(|cell| cell.id)
+    }
+
+    /// Stores the open item's edits in the project and makes the project's
+    /// outdoor cells readable from the game data by their block names, for
+    /// settlements, insides, exports and tests.
+    fn register_project_cells(&mut self) {
+        self.store_workspace_changes();
+        if let Some(library) = self.library.as_mut() {
+            crate::outdoor_cell::register_project_cells(&self.project, library);
         }
     }
 
@@ -1394,6 +1826,45 @@ impl DungeonMakerApp {
                     location: DungeonLocation::copied_from(definition),
                 })
             }
+            OpenedItem::DaggerfallSettlement(location_index) => {
+                let locations = library.locations();
+                let definition = locations.get(*location_index)?;
+                // The dungeon under it comes with it.
+                let dungeons = library.dungeons();
+                let dungeon = self
+                    .dungeon_under
+                    .get(&(definition.region_index, definition.location_id))
+                    .and_then(|&index| dungeons.get(index));
+                let id = self.project.new_id();
+                let name = self.project.copy_name(&definition.name);
+                ProjectEntry::Settlement(ProjectSettlement::copied_from(id, &name, definition, dungeon))
+            }
+            OpenedItem::DaggerfallOutdoorCell(block_name) => {
+                let data = match library.rmb_data(block_name) {
+                    Ok(data) => data,
+                    Err(error) => {
+                        self.error_message = Some(format!("Could not copy {block_name}: {error}"));
+                        return None;
+                    }
+                };
+                let base_name = match self.custom_names.room_name(block_name) {
+                    Some(custom_name) => custom_name.to_string(),
+                    None => block_name.trim_end_matches(".RMB").to_string(),
+                };
+                ProjectEntry::OutdoorCell(ProjectOutdoorCell {
+                    id: self.project.new_id(),
+                    name: self.project.copy_name(&base_name),
+                    based_on: Some(block_name.clone()),
+                    data,
+                    land: crate::land::LandShape::default(),
+                })
+            }
+            OpenedItem::DaggerfallInterior(_) => {
+                self.status_message = "Buildings' insides cannot be copied into the project yet: copy the \
+                                       outdoor cell they are in"
+                    .to_string();
+                return None;
+            }
             _ => return None,
         };
         let id = entry.id();
@@ -1416,6 +1887,35 @@ impl DungeonMakerApp {
         let Some(id) = self.add_copy_of_daggerfall_item(&item, open_room_scene.as_ref(), None) else {
             return;
         };
+        // A settlement's or outdoor cell's copy is shown editable, where the
+        // original was shown read-only, looking as the original did. A cell
+        // window of the settlement stays open.
+        if matches!(item, OpenedItem::DaggerfallSettlement(_) | OpenedItem::DaggerfallOutdoorCell(_)) {
+            let message = format!("{}. You can now edit it.", self.status_message);
+            let old = std::mem::replace(&mut self.workspace, Workspace::Empty);
+            let cell_window = self.cell_window.take();
+            self.open_project_item(id);
+            if let Workspace::Exterior(mut old) = old {
+                if let (Workspace::Exterior(view), Some(library)) =
+                    (&mut self.workspace, self.library.as_mut())
+                {
+                    view.keep_view_of(&mut old, library);
+                    view.show_in(old.climate(), old.season(), library);
+                }
+                if let Some(render_state) = self.render_state.as_ref() {
+                    old.release(render_state);
+                }
+            }
+            self.cell_window = cell_window;
+            if let Some(window) = self.cell_window.as_mut() {
+                if let Workspace::Exterior(view) = &self.workspace {
+                    window.view.set_shown_in(Some(view.title.clone()));
+                }
+            }
+            self.status_message = message;
+            self.show_current_names();
+            return;
+        }
         self.opened_item = Some(OpenedItem::Project(id));
         let message = format!("{}. You can now edit it.", self.status_message);
         let category = self.project.room(id).map(|room| room.category);
@@ -1526,10 +2026,22 @@ impl DungeonMakerApp {
                 .is_some_and(|dungeon| dungeon.rooms.iter().any(|placement| placement.room == Some(id))),
             _ => false,
         };
-        if self.opened_item == Some(OpenedItem::Project(id)) || open_dungeon_uses_room {
+        // So is a settlement using a deleted outdoor cell.
+        let open_settlement_uses_cell = match self.opened_item {
+            Some(OpenedItem::Project(open_id)) => self
+                .project
+                .settlement(open_id)
+                .is_some_and(|settlement| settlement.cells.iter().any(|cell| cell.cell == Some(id))),
+            _ => false,
+        };
+        if self.opened_item == Some(OpenedItem::Project(id))
+            || open_dungeon_uses_room
+            || open_settlement_uses_cell
+        {
             self.set_workspace(Workspace::Empty, None);
         }
         self.project.stop_using_room(id);
+        self.project.stop_using_outdoor_cell(id);
         if let Some(entry) = self.project.remove(id) {
             self.status_message = format!("Deleted {}", entry.name());
         }
@@ -2117,11 +2629,16 @@ impl DungeonMakerApp {
         if self.custom_names.is_favorite(favorite) {
             self.custom_names.toggle_favorite(favorite);
         }
-        if let Workspace::Room(editor) = &mut self.workspace {
-            editor.forget_custom_model(model_id);
+        match &mut self.workspace {
+            Workspace::Room(editor) => editor.forget_custom_model(model_id),
+            Workspace::Exterior(view) => view.forget_custom_model(model_id),
+            _ => {}
         }
         for window in &mut self.room_windows {
             window.editor.forget_custom_model(model_id);
+        }
+        if let Some(window) = self.cell_window.as_mut() {
+            window.view.forget_custom_model(model_id);
         }
         self.status_message = match removed {
             0 => format!("Deleted the model {name}"),
@@ -2228,6 +2745,19 @@ impl DungeonMakerApp {
             ui.close_menu();
         }
         export_response.on_disabled_hover_text("Needs the game data, including MAPS.BSA");
+        let import_button = egui::Button::new("Import Daggerfall Unity mod…");
+        let import_response = ui
+            .add_enabled(self.can_open_dungeons(), import_button)
+            .on_hover_text(
+                "Brings what a Daggerfall Unity mod (.dfmod) holds into your project: its dungeons and \
+                 settlements, dungeon and outdoor cells, replaced buildings, models and images. You choose \
+                 what, in the window it opens. The mod itself is not changed.",
+            )
+            .on_disabled_hover_text("Needs the game data, including MAPS.BSA");
+        if import_response.clicked() {
+            ui.close_menu();
+            self.choose_mod_to_import();
+        }
         ui.separator();
         let has_library = self.library.is_some();
         if ui.add_enabled(has_library, egui::Button::new("Open cell…").shortcut_text("Ctrl+O")).clicked() {
@@ -2389,7 +2919,7 @@ impl DungeonMakerApp {
                         .unwrap_or_default(),
                     _ => DungeonLocation::default(),
                 };
-                let other_dungeons = self.project.placed_dungeons(open_dungeon.map(|dungeon| dungeon.id));
+                let other_dungeons = self.project.placed_locations(open_dungeon.map(|dungeon| dungeon.id));
                 // The song the game plays there unless another is chosen: a Daggerfall
                 // dungeon's own, or that of the dungeon a project dungeon replaces.
                 let game_definition = match (open_dungeon, &self.opened_item) {
@@ -2482,41 +3012,61 @@ impl DungeonMakerApp {
             }
             Workspace::Exterior(view) => {
                 let locations = resources.library.locations();
-                let (dungeon, used_in) = match &view.subject {
-                    ExteriorSubject::Settlement(index) => {
-                        let dungeon = locations.get(*index).and_then(|location| {
-                            self.dungeon_under.get(&(location.region_index, location.location_id)).copied()
-                        });
-                        (dungeon, Vec::new())
-                    }
-                    ExteriorSubject::Cell(name) => (None, self.outdoor_usage.get(name).cloned().unwrap_or_default()),
-                };
                 let dungeons = resources.library.dungeons();
+                let world = resources.library.world_map();
+                let lookups = ExteriorLookups::of(
+                    &view.subject,
+                    &self.project,
+                    &self.outdoor_usage,
+                    &self.dungeon_under,
+                    &locations,
+                    &dungeons,
+                );
                 let references = resources.library.references();
-                // The dungeons under the locations built with the cell shown.
-                let cell_dungeons: Vec<(usize, &str)> = used_in
-                    .iter()
-                    .filter_map(|&location| {
-                        let location = locations.get(location)?;
-                        let index = *self.dungeon_under.get(&(location.region_index, location.location_id))?;
-                        Some((index, dungeons.get(index)?.name.as_str()))
-                    })
-                    .collect();
+                let (cell_dungeons, project_cell_users) = lookups.named(&dungeons);
                 let details = ExteriorDetails {
                     locations: &locations,
-                    dungeon: dungeon
-                        .and_then(|index| Some((index, dungeons.get(index)?.name.as_str()))),
-                    used_in: &used_in,
+                    dungeon: lookups.dungeon.and_then(|index| Some((index, dungeons.get(index)?.name.as_str()))),
+                    used_in: &lookups.used_in,
                     cell_dungeons: &cell_dungeons,
                     references: &references,
+                    world: world.as_deref(),
+                    project_cell_users: &project_cell_users,
                 };
+                // A project outdoor cell's asset palette, along the bottom.
+                view.show_cell_palette(context, &mut resources);
+                custom_model_request = view.take_custom_model_request();
                 exterior_action =
                     view.show_properties(context, &details, resources.custom_names, resources.library);
+                // A project settlement's world map window, when it is open.
+                if let (Some(id), Some(world)) = (view.project_id(), world.as_deref()) {
+                    let others = self.project.placed_locations(Some(id));
+                    let request = exterior_view::SettlementMapRequest {
+                        world,
+                        others: &others,
+                        daggerfall_dungeons: &dungeons,
+                        daggerfall_locations: &locations,
+                    };
+                    if let Some(action) = view.show_map_window(context, &request) {
+                        exterior_action = Some(action);
+                    }
+                }
                 egui::CentralPanel::default().frame(egui::Frame::none()).show(context, |ui| {
                     if let Some(action) = view.show(ui, &mut resources) {
                         exterior_action = Some(action);
                     }
                 });
+                // The inside of a project cell's building, when it is being edited.
+                view.show_inside_window(context, &mut resources, self.project_panel.interiors());
+                // Trying to change Daggerfall's own settlement or cell offers a copy.
+                if view.take_blocked_edit() && self.copy_prompt.is_none() {
+                    let subject = match self.opened_item {
+                        Some(OpenedItem::DaggerfallSettlement(_)) => Some(CopySubject::Settlement),
+                        Some(OpenedItem::DaggerfallOutdoorCell(_)) => Some(CopySubject::OutdoorCell),
+                        _ => None,
+                    };
+                    self.copy_prompt = subject.map(|subject| CopyPrompt { subject, viewport: None });
+                }
             }
             Workspace::Empty => show_centered_hint(
                 context,
@@ -2526,27 +3076,8 @@ impl DungeonMakerApp {
         if let Some(request) = custom_model_request {
             self.handle_custom_model_request(request);
         }
-        match exterior_action {
-            Some(ExteriorOpen::Cell(name)) => self.open_outdoor_cell(&name),
-            Some(ExteriorOpen::Settlement(index)) => self.open_settlement(index),
-            Some(ExteriorOpen::Dungeon(index)) => self.open_dungeon(index),
-            Some(ExteriorOpen::DungeonUnder(location_index)) => {
-                let locations = self.library.as_mut().map(|library| library.locations());
-                let dungeon = locations.as_ref().and_then(|locations| {
-                    let location = locations.get(location_index)?;
-                    self.dungeon_under.get(&(location.region_index, location.location_id)).copied()
-                });
-                match dungeon {
-                    Some(index) => self.open_dungeon(index),
-                    None => {
-                        self.status_message = "This location's dungeon is not in the dungeon list".to_string()
-                    }
-                }
-            }
-            Some(ExteriorOpen::Interior { key, place, climate }) => {
-                self.open_interior_window(key, place, climate)
-            }
-            None => {}
+        if let Some(action) = exterior_action {
+            self.handle_exterior_action(context, action);
         }
         match interior_action {
             Some(InteriorOpen::Settlement(index)) => self.open_settlement(index),
@@ -2588,6 +3119,46 @@ impl DungeonMakerApp {
         }
         if let Some(item) = open_request {
             self.open_item(&item);
+        }
+    }
+
+    /// Carries out what the user asked for in a settlement's or outdoor cell's
+    /// view or properties, in the main window or the cell window.
+    fn handle_exterior_action(&mut self, context: &egui::Context, action: ExteriorOpen) {
+        match action {
+            ExteriorOpen::Cell(name) => match self.project_cell_named(&name) {
+                Some(id) => self.open_project_item(id),
+                None => self.open_outdoor_cell(&name),
+            },
+            ExteriorOpen::EditCell(square) => self.open_cell_window(context, square),
+            ExteriorOpen::Settlement(index) => self.open_settlement(index),
+            ExteriorOpen::Dungeon(index) => self.open_dungeon(index),
+            ExteriorOpen::DungeonUnder(location_index) => {
+                let locations = self.library.as_mut().map(|library| library.locations());
+                let dungeon = locations.as_ref().and_then(|locations| {
+                    let location = locations.get(location_index)?;
+                    self.dungeon_under.get(&(location.region_index, location.location_id)).copied()
+                });
+                match dungeon {
+                    Some(index) => self.open_dungeon(index),
+                    None => {
+                        self.status_message = "This location's dungeon is not in the dungeon list".to_string()
+                    }
+                }
+            }
+            ExteriorOpen::Interior { key, place, climate } => self.open_interior_window(key, place, climate),
+            ExteriorOpen::DaggerfallDungeon(reference) => {
+                let index = self
+                    .library
+                    .as_mut()
+                    .and_then(|library| library.dungeons().iter().position(|dungeon| reference.is(dungeon)));
+                match index {
+                    Some(index) => self.open_dungeon(index),
+                    None => self.status_message = format!("{} is not in the dungeon list", reference.label()),
+                }
+            }
+            ExteriorOpen::EditSettlement(settlement) => self.apply_settlement_edit(*settlement),
+            ExteriorOpen::CopyToProject => self.convert_open_item_to_copy(),
         }
     }
 
@@ -3087,13 +3658,263 @@ impl DungeonMakerApp {
         }
     }
 
+    /// Draws the cell window, if one is open, and copies a project cell's
+    /// edits into the project as they are made. The settlement is drawn again
+    /// once a change is finished (not while something is dragged or painted).
+    fn show_cell_window(&mut self, context: &egui::Context) {
+        let Some(mut boxed) = self.cell_window.take() else { return };
+        let window = &mut *boxed;
+        // The settlement's name, which may have changed.
+        if let Workspace::Exterior(settlement) = &self.workspace {
+            window.view.set_shown_in(Some(settlement.title.clone()));
+        }
+        let settlement_name = match &self.workspace {
+            Workspace::Exterior(settlement) => settlement.title.clone(),
+            _ => String::new(),
+        };
+        let cell_id = match window.view.subject {
+            ExteriorSubject::ProjectCell(id) => Some(id),
+            _ => None,
+        };
+        let unsaved = cell_id.is_some_and(|id| self.item_has_unsaved_changes(id));
+        let prompt = self.copy_prompt.filter(|prompt| prompt.viewport == Some(window.viewport_id));
+        let Some(library) = self.library.as_mut() else {
+            self.cell_window = Some(boxed);
+            return;
+        };
+        let locations = library.locations();
+        let dungeons = library.dungeons();
+        let world = library.world_map();
+        let references = library.references();
+        let lookups = ExteriorLookups::of(
+            &window.view.subject,
+            &self.project,
+            &self.outdoor_usage,
+            &self.dungeon_under,
+            &locations,
+            &dungeons,
+        );
+        let (cell_dungeons, project_cell_users) = lookups.named(&dungeons);
+        let details = ExteriorDetails {
+            locations: &locations,
+            dungeon: None,
+            used_in: &lookups.used_in,
+            cell_dungeons: &cell_dungeons,
+            references: &references,
+            world: world.as_deref(),
+            project_cell_users: &project_cell_users,
+        };
+        let mut resources = EditorResources {
+            library,
+            render_state: self.render_state.as_ref(),
+            renderer: self.renderer.as_mut(),
+            catalog: &self.catalog,
+            custom_names: &mut self.custom_names,
+            prefabs: &mut self.prefabs,
+            custom_models: &self.custom_models,
+            texture_setting: &mut self.texture_setting,
+            game_texture_mode: self.game_texture_mode,
+            unity: self.unity_text.as_deref(),
+        };
+        let interiors = self.project_panel.interiors();
+        let mark = if unsaved { "*" } else { "" };
+        let title = format!("{}{mark} in {settlement_name} - {APPLICATION_NAME}", window.view.title);
+        let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size(ROOM_WINDOW_SIZE);
+        let mut action = None;
+        let mut copy_choice = None;
+        let mut save_requested = false;
+        let mut pointer_down = false;
+        context.show_viewport_immediate(window.viewport_id, builder, |window_context, _class| {
+            if window_context.input(|input| input.viewport().close_requested()) {
+                window.is_open = false;
+            }
+            // Ctrl+S saves the settlement, with its cells.
+            let save = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+            save_requested |= window_context.input_mut(|input| input.consume_shortcut(&save));
+            window.view.handle_shortcuts(window_context, resources.library);
+            egui::TopBottomPanel::bottom(egui::Id::new(("cell_window_status", window.viewport_id))).show(
+                window_context,
+                |ui| {
+                    ui.label(window.view.status_text(resources.custom_names, &locations));
+                },
+            );
+            window.view.show_cell_palette(window_context, &mut resources);
+            action = window.view.show_properties(
+                window_context,
+                &details,
+                resources.custom_names,
+                resources.library,
+            );
+            egui::CentralPanel::default().frame(egui::Frame::none()).show(window_context, |ui| {
+                if let Some(request) = window.view.show(ui, &mut resources) {
+                    action = Some(request);
+                }
+            });
+            // The inside of a building of the cell, when it is being edited.
+            window.view.show_inside_window(window_context, &mut resources, interiors);
+            if let Some(prompt) = prompt {
+                copy_choice = show_copy_prompt(window_context, prompt.subject);
+            }
+            pointer_down = window_context.input(|input| input.pointer.any_down());
+        });
+
+        let custom_model_request = window.view.take_custom_model_request();
+        let blocked = window.view.take_blocked_edit();
+        // A project cell's edits go to the project, every frame.
+        let mut redraw = false;
+        if let Some(id) = cell_id {
+            let rename = window.view.take_cell_rename();
+            match self.project.outdoor_cell_mut(id) {
+                Some(cell) => {
+                    if let Some(edited) = window.view.edited_cell() {
+                        if cell.data != edited.data {
+                            cell.data = edited.data.clone();
+                        }
+                        if cell.land != edited.land {
+                            cell.land = edited.land.clone();
+                        }
+                        let drawn = window.drawn.as_ref().map(|(data, land)| (data, land));
+                        if !pointer_down && drawn != Some((&edited.data, &edited.land)) {
+                            window.drawn = Some((edited.data.clone(), edited.land.clone()));
+                            redraw = true;
+                        }
+                    }
+                    if let Some(name) = rename {
+                        cell.name = name;
+                    }
+                    let name = cell.name.clone();
+                    window.view.set_cell_name(&name);
+                }
+                // The cell was deleted from the project.
+                None => window.is_open = false,
+            }
+        }
+        let viewport = window.viewport_id;
+        let is_open = window.is_open;
+        match is_open {
+            true => self.cell_window = Some(boxed),
+            false => {
+                if let Some(render_state) = self.render_state.as_ref() {
+                    boxed.view.release(render_state);
+                }
+                if self.copy_prompt.is_some_and(|prompt| prompt.viewport == Some(viewport)) {
+                    self.copy_prompt = None;
+                }
+            }
+        }
+
+        if let Some(request) = custom_model_request {
+            self.handle_custom_model_request(request);
+        }
+        // Trying to change one of Daggerfall's cells offers to copy it for the settlement.
+        if blocked && is_open && self.copy_prompt.is_none() {
+            let subject = match self.opened_item {
+                Some(OpenedItem::DaggerfallSettlement(_)) => CopySubject::SettlementAndCell,
+                _ => CopySubject::CellInSettlement,
+            };
+            self.copy_prompt = Some(CopyPrompt { subject, viewport: Some(viewport) });
+        }
+        if let Some(choice) = copy_choice {
+            self.answer_copy_prompt(choice);
+        }
+        if redraw {
+            self.redraw_open_settlement();
+        }
+        if save_requested {
+            self.save_open_item();
+        }
+        match action {
+            // Make an editable copy, in the window: for the settlement.
+            Some(ExteriorOpen::CopyToProject) => self.copy_cell_in_open_settlement(),
+            Some(action) => self.handle_exterior_action(context, action),
+            None => {}
+        }
+    }
+
+    /// Draws the open project settlement again from the project, after one of
+    /// its cells changed in the cell window, keeping the status message.
+    fn redraw_open_settlement(&mut self) {
+        let Some(OpenedItem::Project(id)) = self.opened_item else { return };
+        let Some(settlement) = self.project.settlement(id).cloned() else { return };
+        let status = std::mem::take(&mut self.status_message);
+        self.apply_settlement_edit(settlement);
+        self.status_message = status;
+    }
+
+    /// Copies the Daggerfall outdoor cell shown in the cell window into the
+    /// project, in its square of the open settlement, copying the settlement
+    /// first if it is Daggerfall's own too. The window then edits the copy.
+    fn copy_cell_in_open_settlement(&mut self) {
+        if matches!(self.opened_item, Some(OpenedItem::DaggerfallSettlement(_))) {
+            self.convert_open_item_to_copy();
+        }
+        let Some(OpenedItem::Project(settlement_id)) = self.opened_item else { return };
+        let Some((square, block_name)) =
+            self.cell_window.as_ref().and_then(|window| match &window.view.subject {
+                ExteriorSubject::Cell(name) => Some((window.square, name.clone())),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let Some(library) = self.library.as_mut() else { return };
+        let data = match library.rmb_data(&block_name) {
+            Ok(data) => data,
+            Err(error) => {
+                self.error_message = Some(format!("Could not copy {block_name}: {error}"));
+                return;
+            }
+        };
+        let base_name = match self.custom_names.room_name(&block_name) {
+            Some(custom_name) => custom_name.to_string(),
+            None => block_name.trim_end_matches(".RMB").to_string(),
+        };
+        let cell = ProjectOutdoorCell {
+            id: self.project.new_id(),
+            name: self.project.copy_name(&base_name),
+            based_on: Some(block_name),
+            data,
+            land: crate::land::LandShape::default(),
+        };
+        self.project.add(ProjectEntry::OutdoorCell(cell.clone()), None);
+        let Some(mut settlement) = self.project.settlement(settlement_id).cloned() else { return };
+        let Some(filled) = settlement.cells.get_mut(square) else { return };
+        *filled = crate::project::SettlementCell {
+            block_name: crate::project::outdoor_block_name(cell.id),
+            cell: Some(cell.id),
+        };
+        let settlement_name = settlement.name.clone();
+        self.apply_settlement_edit(settlement);
+
+        // The window now edits the copy, looking as it did.
+        let (Some(window), Some(library)) = (self.cell_window.as_mut(), self.library.as_mut()) else {
+            return;
+        };
+        let mut view = ExteriorView::project_cell(&cell, library);
+        view.keep_view_of(&mut window.view, library);
+        view.show_in(window.view.climate(), window.view.season(), library);
+        view.set_shown_in(Some(settlement_name.clone()));
+        let message = format!("Created {} for {settlement_name}. You can now edit it.", cell.name);
+        view.set_cell_status(message.clone());
+        let mut old = std::mem::replace(&mut window.view, view);
+        if let Some(render_state) = self.render_state.as_ref() {
+            old.release(render_state);
+        }
+        window.drawn = Some((cell.data, cell.land));
+        self.status_message = message;
+        self.show_current_names();
+    }
+
     /// Acts on the answer to the copy prompt.
     fn answer_copy_prompt(&mut self, choice: CopyChoice) {
         let Some(prompt) = self.copy_prompt.take() else { return };
         if choice == CopyChoice::Cancel {
             return;
         }
+        let in_cell_window =
+            |viewport| self.cell_window.as_ref().is_some_and(|window| window.viewport_id == viewport);
         match prompt.viewport {
+            Some(viewport) if in_cell_window(viewport) => self.copy_cell_in_open_settlement(),
             Some(viewport) => self.copy_room_in_open_dungeon(viewport),
             None => self.convert_open_item_to_copy(),
         }
@@ -3207,16 +4028,30 @@ impl DungeonMakerApp {
     /// Draws the error popup, if there is an error to report.
     fn show_error_window(&mut self, context: &egui::Context) {
         let Some(message) = self.error_message.clone() else { return };
+        // A long message (such as an import's report) scrolls, so the window
+        // always fits the screen and its OK button stays in reach.
+        let screen = context.screen_rect();
+        let width = (screen.width() - 80.0).clamp(260.0, 720.0);
+        let text_height = (screen.height() - 200.0).max(100.0);
+        let mut open = true;
         egui::Window::new("Error")
+            .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .max_width(width)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(context, |ui| {
-                ui.label(message);
+                egui::ScrollArea::vertical().max_height(text_height).show(ui, |ui| {
+                    ui.add(egui::Label::new(message).wrap());
+                });
+                ui.separator();
                 if ui.button("OK").clicked() {
                     self.error_message = None;
                 }
             });
+        if !open {
+            self.error_message = None;
+        }
     }
 
     /// Updates the main window title to show what is open.
@@ -3235,7 +4070,7 @@ impl DungeonMakerApp {
             Workspace::Exterior(view) => {
                 let locations =
                     self.library.as_ref().map(library_locations).unwrap_or_else(|| std::sync::Arc::new([]));
-                Some(view.description(&locations))
+                Some(format!("{}{item_mark}", view.description(&locations)))
             }
             Workspace::Interior(view) => Some(format!("Inside {}", view.description())),
             Workspace::Empty => None,
@@ -3265,6 +4100,8 @@ impl eframe::App for DungeonMakerApp {
         self.show_menu_bar(context);
         self.show_status_bar(context);
         self.show_project_panel(context);
+        // Settlements, insides and tests read the project's outdoor cells as edited so far.
+        self.register_project_cells();
         self.show_workspace(context);
 
         if let Some(folder) = self.arena2_prompt.show(context, self.library.is_some()) {
@@ -3282,8 +4119,10 @@ impl eframe::App for DungeonMakerApp {
             }
         }
         self.show_export_window(context);
+        self.show_mod_import(context);
         show_controls_window(context, &mut self.show_controls_window);
         self.show_room_windows(context);
+        self.show_cell_window(context);
         self.show_interior_window(context);
         self.show_main_copy_prompt(context);
         self.show_delete_prompt(context);
@@ -3343,6 +4182,16 @@ fn show_copy_prompt(context: &egui::Context, subject: CopySubject) -> Option<Cop
         CopySubject::RoomInDungeon => (
             "You cannot edit cells from Daggerfall",
             Some("Create a copy copies this cell for this dungeon."),
+        ),
+        CopySubject::OutdoorCell => ("You cannot edit outdoor cells from Daggerfall", None),
+        CopySubject::Settlement => ("You cannot edit settlements from Daggerfall", None),
+        CopySubject::SettlementAndCell => (
+            "You cannot edit settlements from Daggerfall",
+            Some("Create a copy copies the settlement and this cell."),
+        ),
+        CopySubject::CellInSettlement => (
+            "You cannot edit outdoor cells from Daggerfall",
+            Some("Create a copy copies this cell for this settlement."),
         ),
     };
     let mut choice = None;

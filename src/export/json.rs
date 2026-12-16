@@ -12,7 +12,10 @@ use serde::Serialize;
 use super::{
     canonical_region_name, model_tag, native_radius, object_groups, object_position, NativePlacement,
 };
-use crate::arena2::{ClassicLocation, LocationExterior, LocationType, MapPixel};
+use crate::arena2::{
+    ClassicLocation, LocationExterior, LocationType, MapPixel, RmbData, RmbFlatRecord, RmbModelRecord,
+    RmbObjects,
+};
 use crate::scene::{SceneObject, SceneObjectKind};
 
 /// Native units per map pixel, for a location's world position.
@@ -584,7 +587,7 @@ impl Location {
                     location_id: 0,
                     width: exterior.width as u8,
                     height: exterior.height as u8,
-                    port_town_and_unknown: 0,
+                    port_town_and_unknown: u8::from(exterior.port_town),
                     block_names: exterior.block_names.clone(),
                 },
             },
@@ -642,7 +645,7 @@ impl Climate {
 }
 
 /// Daggerfall Unity's name for a location type (`DFRegion.LocationTypes`).
-fn location_type_name(location_type: LocationType) -> &'static str {
+pub(crate) fn location_type_name(location_type: LocationType) -> &'static str {
     const NAMES: [&str; 15] = [
         "TownCity",
         "TownHamlet",
@@ -664,7 +667,7 @@ fn location_type_name(location_type: LocationType) -> &'static str {
 }
 
 /// Daggerfall Unity's name for dungeon type `value` (`DFRegion.DungeonTypes`).
-fn dungeon_type_name(value: u8) -> &'static str {
+pub(crate) fn dungeon_type_name(value: u8) -> &'static str {
     const NAMES: [&str; 19] = [
         "Crypt",
         "OrcStronghold",
@@ -727,6 +730,323 @@ fn building_type(value: u8) -> BuildingType {
             .get(usize::from(value))
             .map_or(BuildingType::Number(value), |name| BuildingType::Named(name)),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Outdoor blocks
+// ---------------------------------------------------------------------------
+
+/// A `DFBlock` holding one RMB outdoor block, as Daggerfall Unity reads it
+/// with FullSerializer: no list may be missing, the ground data has exactly
+/// its three keys, and counts the game keeps in a byte must fit one.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbBlockFile {
+    /// Where the block "is" in `BLOCKS.BSA`: added to its doors' positions to
+    /// identify them in saved games, so each block needs its own.
+    pub position: i64,
+    /// Left 0: Daggerfall Unity gives the block the next free index.
+    pub index: i32,
+    pub name: String,
+    #[serde(rename = "Type")]
+    pub block_type: &'static str,
+    pub rmb_block: RmbBlockDesc,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbBlockDesc {
+    pub fld_header: RmbFldHeader,
+    pub sub_records: Vec<RmbSubRecord>,
+    #[serde(rename = "Misc3dObjectRecords")]
+    pub misc_3d_object_records: Vec<Rmb3dObject>,
+    pub misc_flat_object_records: Vec<RmbFlatObject>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbFldHeader {
+    pub num_block_data_records: u8,
+    #[serde(rename = "NumMisc3dObjectRecords")]
+    pub num_misc_3d_object_records: u8,
+    pub num_misc_flat_object_records: u8,
+    pub block_positions: Vec<RmbBlockPosition>,
+    pub building_data_list: Vec<Building>,
+    pub block_data_sizes: Vec<i32>,
+    pub ground_data: RmbGroundData,
+    pub auto_map_data: Vec<u8>,
+    pub name: String,
+    pub other_names: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbBlockPosition {
+    pub x_pos: i32,
+    pub z_pos: i32,
+    pub y_rotation: i32,
+}
+
+/// The ground: exactly these three keys, or Daggerfall Unity reads none of it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbGroundData {
+    pub header: [u8; 8],
+    /// Rows from the north, each from the west.
+    pub ground_tiles: Vec<RmbGroundTile>,
+    pub ground_scenery: Vec<RmbGroundScenery>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbGroundTile {
+    /// The record, plus 0x40 when rotated and 0x80 when flipped: what the game's terrain reads.
+    pub tile_bitfield: u8,
+    pub texture_record: i32,
+    pub is_rotated: bool,
+    pub is_flipped: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbGroundScenery {
+    /// The tree's record in the climate's nature archive, or -1 for none.
+    pub texture_record: i32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbSubRecord {
+    pub x_pos: i32,
+    pub z_pos: i32,
+    pub y_rotation: i32,
+    pub exterior: RmbBlockData,
+    pub interior: RmbBlockData,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbBlockData {
+    pub header: RmbBlockHeader,
+    #[serde(rename = "Block3dObjectRecords")]
+    pub block_3d_object_records: Vec<Rmb3dObject>,
+    pub block_flat_object_records: Vec<RmbFlatObject>,
+    #[serde(rename = "BlockSection3Records")]
+    pub block_section_3_records: Vec<RmbSection3>,
+    pub block_people_records: Vec<RmbFlatObject>,
+    pub block_door_records: Vec<RmbDoor>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbBlockHeader {
+    #[serde(rename = "Num3dObjectRecords")]
+    pub num_3d_object_records: u8,
+    pub num_flat_object_records: u8,
+    #[serde(rename = "NumSection3Records")]
+    pub num_section_3_records: u8,
+    pub num_people_records: u8,
+    pub num_door_records: u8,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Rmb3dObject {
+    /// The model id as plain digits; the game reads `ModelIdNum`.
+    pub model_id: String,
+    pub model_id_num: u32,
+    pub object_type: u8,
+    pub x_pos: i32,
+    pub y_pos: i32,
+    pub z_pos: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_scale: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y_scale: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub z_scale: Option<f32>,
+    pub x_rotation: i16,
+    pub y_rotation: i16,
+    pub z_rotation: i16,
+}
+
+/// A flat or person.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbFlatObject {
+    /// Unique in the block: the game knows the flat by it in saved games and names people from it.
+    pub position: i64,
+    pub x_pos: i32,
+    pub y_pos: i32,
+    pub z_pos: i32,
+    pub texture_archive: i32,
+    pub texture_record: i32,
+    #[serde(rename = "FactionID")]
+    pub faction_id: i16,
+    pub flags: u8,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbSection3 {
+    pub x_pos: i32,
+    pub y_pos: i32,
+    pub z_pos: i32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RmbDoor {
+    pub position: i32,
+    pub x_pos: i32,
+    pub y_pos: i32,
+    pub z_pos: i32,
+    pub y_rotation: i16,
+    pub open_rotation: i16,
+    pub door_model_index: u8,
+}
+
+impl RmbBlockFile {
+    /// The block called `name` (for example `DDM00017.RMB`) at `position`, holding `data`.
+    /// Fails when a count the game keeps in a byte does not fit one.
+    pub fn of(name: &str, position: i64, data: &RmbData) -> Result<Self, String> {
+        let count = |count: usize, what: &str| {
+            u8::try_from(count).map_err(|_| format!("{name} has {count} {what}, more than the game can read"))
+        };
+        let model = |model: &RmbModelRecord| Rmb3dObject {
+            model_id: model.model_id.to_string(),
+            model_id_num: model.model_id,
+            object_type: model.object_type,
+            x_pos: model.position.x,
+            y_pos: model.position.y,
+            z_pos: model.position.z,
+            x_scale: model.scale.map(|scale| scale.x),
+            y_scale: model.scale.map(|scale| scale.y),
+            z_scale: model.scale.map(|scale| scale.z),
+            x_rotation: wrap_rotation(model.rotation.x),
+            y_rotation: wrap_rotation(model.rotation.y),
+            z_rotation: wrap_rotation(model.rotation.z),
+        };
+        let flat = |flat: &RmbFlatRecord| RmbFlatObject {
+            position: i64::from(flat.record_offset),
+            x_pos: flat.position.x,
+            y_pos: flat.position.y,
+            z_pos: flat.position.z,
+            texture_archive: i32::from(flat.texture.archive),
+            texture_record: i32::from(flat.texture.record),
+            faction_id: flat.faction_id as i16,
+            flags: flat.flags,
+        };
+        let objects = |objects: &RmbObjects| -> Result<RmbBlockData, String> {
+            Ok(RmbBlockData {
+                header: RmbBlockHeader {
+                    num_3d_object_records: count(objects.models.len(), "models in a building")?,
+                    num_flat_object_records: count(objects.flats.len(), "flats in a building")?,
+                    num_section_3_records: count(objects.spawn_points.len(), "enemy points in a building")?,
+                    num_people_records: count(objects.people.len(), "people in a building")?,
+                    num_door_records: count(objects.doors.len(), "doors in a building")?,
+                },
+                block_3d_object_records: objects.models.iter().map(model).collect(),
+                block_flat_object_records: objects.flats.iter().map(flat).collect(),
+                block_section_3_records: objects
+                    .spawn_points
+                    .iter()
+                    .map(|point| RmbSection3 { x_pos: point.x, y_pos: point.y, z_pos: point.z })
+                    .collect(),
+                block_people_records: objects.people.iter().map(flat).collect(),
+                block_door_records: objects
+                    .doors
+                    .iter()
+                    .map(|door| RmbDoor {
+                        position: door.record_offset as i32,
+                        x_pos: door.position.x,
+                        y_pos: door.position.y,
+                        z_pos: door.position.z,
+                        y_rotation: door.rotation,
+                        open_rotation: door.open_rotation,
+                        door_model_index: door.model_index,
+                    })
+                    .collect(),
+            })
+        };
+        let sub_records = data
+            .buildings
+            .iter()
+            .map(|building| {
+                Ok(RmbSubRecord {
+                    x_pos: building.x,
+                    z_pos: building.z,
+                    y_rotation: building.rotation,
+                    exterior: objects(&building.exterior)?,
+                    interior: objects(&building.interior)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self {
+            position,
+            index: 0,
+            name: name.to_string(),
+            block_type: "Rmb",
+            rmb_block: RmbBlockDesc {
+                fld_header: RmbFldHeader {
+                    num_block_data_records: count(data.buildings.len(), "buildings")?,
+                    num_misc_3d_object_records: count(data.models.len(), "loose models")?,
+                    num_misc_flat_object_records: count(data.flats.len(), "loose flats")?,
+                    block_positions: data
+                        .buildings
+                        .iter()
+                        .map(|building| RmbBlockPosition {
+                            x_pos: building.x,
+                            z_pos: building.z,
+                            y_rotation: building.rotation,
+                        })
+                        .collect(),
+                    building_data_list: data
+                        .buildings
+                        .iter()
+                        .map(|building| Building {
+                            name_seed: building.data.name_seed,
+                            faction_id: building.data.faction_id,
+                            sector: building.data.sector,
+                            location_id: building.location_id,
+                            building_type: building_type(building.data.building_type),
+                            quality: building.data.quality,
+                        })
+                        .collect(),
+                    block_data_sizes: vec![0; data.buildings.len()],
+                    ground_data: RmbGroundData {
+                        header: [0; 8],
+                        ground_tiles: data
+                            .ground
+                            .iter()
+                            .map(|tile| RmbGroundTile {
+                                tile_bitfield: tile.to_byte(),
+                                texture_record: i32::from(tile.record),
+                                is_rotated: tile.rotated,
+                                is_flipped: tile.flipped,
+                            })
+                            .collect(),
+                        ground_scenery: data
+                            .scenery
+                            .iter()
+                            .map(|&record| RmbGroundScenery { texture_record: record })
+                            .collect(),
+                    },
+                    auto_map_data: data.automap.clone(),
+                    name: name.to_string(),
+                    other_names: data.buildings.iter().map(|building| building.other_name.clone()).collect(),
+                },
+                sub_records,
+                misc_3d_object_records: data.models.iter().map(model).collect(),
+                misc_flat_object_records: data.flats.iter().map(flat).collect(),
+            },
+        })
+    }
+}
+
+/// A rotation in native units as the game's 16-bit fields hold it.
+fn wrap_rotation(rotation: i32) -> i16 {
+    i16::try_from(rotation).unwrap_or_else(|_| rotation.rem_euclid(2048) as i16)
 }
 
 // ---------------------------------------------------------------------------

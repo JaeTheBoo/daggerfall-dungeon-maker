@@ -22,7 +22,7 @@ use super::viewport_tools::{
     aspect_ratio, draw_unclosed_openings, find_unclosed_openings, handle_camera_input, paint_scene,
     size_in_pixels, EditorResources, ViewportProjection, UNCLOSED_CHECK_INTERVAL,
 };
-use super::world_map::{occupant, MapChoice, MapPickRequest, WorldMapPicker};
+use super::world_map::{occupant, MapChoice, MapPickRequest, PlacedKind, WorldMapPicker};
 use crate::arena2::{Arena2Library, DungeonDefinition, LocationType, MapPixel, WorldMap, RDB_BLOCK_SIDE};
 use crate::camera::OrbitCamera;
 use crate::custom_names::CustomNames;
@@ -935,6 +935,8 @@ impl DungeonView {
                     (!problems.is_empty()).then(|| problems.join(" and "))
                 },
                 daggerfall_dungeons: request.daggerfall_dungeons,
+                kind: PlacedKind::Dungeon,
+                daggerfall_locations: &[],
             };
             if let Some(choice) = self.map_picker.show(context, &map_request) {
                 let replaces = match &choice {

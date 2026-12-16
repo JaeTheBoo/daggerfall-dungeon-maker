@@ -1,22 +1,25 @@
-//! A window of its own showing the world map, for choosing where a dungeon goes.
+//! A window of its own showing the world map, for choosing where a dungeon or
+//! a settlement goes.
 //!
 //! The map is drawn from the game data: each region in its own colour, the sea
 //! in blue, and every location as a dark dot (dungeons in red). Scroll to zoom,
-//! drag to pan, and click a spot to choose it for the dungeon; the choice is
-//! only made when **Select Location** (bottom right) is pressed. Clicking one
-//! of Daggerfall's dungeons chooses to replace it: the dungeon then takes that
-//! dungeon's place in the game. Every dungeon of
-//! the project that has a spot is marked with a diamond and its name, the one
-//! being placed in yellow and the others in cyan.
+//! drag to pan, and click a spot to choose it; the choice is only made when
+//! **Select Location** (bottom right) is pressed. Clicking one of Daggerfall's
+//! dungeons, for a dungeon, or any of its locations, for a settlement, chooses
+//! to replace it: the dungeon or settlement then takes that location's place
+//! in the game. Every dungeon and settlement of the project that has a spot is
+//! marked with a diamond and its name, the one being placed in yellow and the
+//! others in cyan.
 //!
-//! The search field finds a location by name (Daggerfall's own, or a project
-//! dungeon), suggesting matches as the user types; choosing one, or **Find**,
+//! The search field finds a location by name (Daggerfall's own, or one of the
+//! project's), suggesting matches as the user types; choosing one, or **Find**,
 //! zooms in on it and rings it in white.
 
 use eframe::egui;
 
 use crate::arena2::{
-    region_name, DungeonDefinition, LocationType, MapPixel, WorldMap, MAP_HEIGHT, MAP_WIDTH,
+    region_name, DungeonDefinition, LocationDefinition, LocationType, MapPixel, WorldMap, MAP_HEIGHT,
+    MAP_WIDTH,
 };
 use crate::project::DungeonReference;
 
@@ -60,8 +63,47 @@ pub struct MapPickRequest<'request> {
     pub read_only: bool,
     /// Why the dungeon cannot be placed yet, if it cannot: the map is then only shown.
     pub placement_blocked: Option<String>,
-    /// Daggerfall's dungeons, which can be chosen to be replaced.
+    /// Daggerfall's dungeons, which a dungeon can replace.
     pub daggerfall_dungeons: &'request [DungeonDefinition],
+    /// What is placed: a dungeon or a settlement.
+    pub kind: PlacedKind,
+    /// Daggerfall's locations, which a settlement can replace (empty for a dungeon).
+    pub daggerfall_locations: &'request [LocationDefinition],
+}
+
+/// What the map window places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacedKind {
+    /// A dungeon, which can take the place of one of Daggerfall's dungeons.
+    Dungeon,
+    /// A settlement, which can take the place of any of Daggerfall's locations.
+    Settlement,
+}
+
+impl PlacedKind {
+    /// What is placed, for example "dungeon".
+    fn word(self) -> &'static str {
+        match self {
+            Self::Dungeon => "dungeon",
+            Self::Settlement => "settlement",
+        }
+    }
+
+    /// What it can replace, for example "location".
+    fn replaced_word(self) -> &'static str {
+        match self {
+            Self::Dungeon => "dungeon",
+            Self::Settlement => "location",
+        }
+    }
+
+    /// The same, plural.
+    fn replaceable(self) -> &'static str {
+        match self {
+            Self::Dungeon => "dungeons",
+            Self::Settlement => "locations",
+        }
+    }
 }
 
 /// Where the user chose to put the dungeon.
@@ -198,8 +240,11 @@ impl WorldMapPicker {
                                 ui.label(egui::RichText::new("Scroll to zoom, drag to pan.").weak());
                             }
                             (None, false) => {
-                                let hint = "Click a free spot, or one of Daggerfall's dungeons to replace \
-                                            it, then Select Location. Scroll to zoom, drag to pan.";
+                                let hint = format!(
+                                    "Click a free spot, or one of Daggerfall's {} to replace it, then Select \
+                                     Location. Scroll to zoom, drag to pan.",
+                                    request.kind.replaceable()
+                                );
                                 ui.label(egui::RichText::new(hint).weak());
                             }
                         }
@@ -213,8 +258,8 @@ impl WorldMapPicker {
                         }
                         if let Some(pixel) = request.current {
                             if ui
-                                .button("Go to dungeon")
-                                .on_hover_text("Zoom in on the dungeon's spot")
+                                .button(format!("Go to {}", request.kind.word()))
+                                .on_hover_text(format!("Zoom in on the {}'s spot", request.kind.word()))
                                 .clicked()
                             {
                                 self.zoom = self.zoom.max(6.0);
@@ -223,8 +268,12 @@ impl WorldMapPicker {
                         }
                         let (icon, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                         paint_diamond(ui.painter(), icon.center(), OTHER_DUNGEON_COLOR);
-                        ui.label(egui::RichText::new("your dungeons").color(OTHER_DUNGEON_COLOR))
-                            .on_hover_text("Every dungeon of this project that has a spot on the map");
+                        ui.label(
+                            egui::RichText::new("your dungeons and settlements").color(OTHER_DUNGEON_COLOR),
+                        )
+                        .on_hover_text(
+                            "Every dungeon and settlement of this project that has a spot on the map",
+                        );
                     });
                     self.show_search(ui, request);
                     if let Some(choice) = self.show_map(ui, &texture, request) {
@@ -329,8 +378,12 @@ impl WorldMapPicker {
                     }
                     Some(MapChoice::Replace(replaced, pixel)) => {
                         ui.label(format!("Chosen: replace {} at {pixel}", replaced.label())).on_hover_text(
-                            "The dungeon takes this dungeon's place in the game: its spot, and its name, \
-                             which quests and the travel map know it by.",
+                            format!(
+                                "The {} takes this {}'s place in the game: its spot, and its name, which \
+                                 quests and the travel map know it by.",
+                                request.kind.word(),
+                                request.kind.replaced_word()
+                            ),
                         );
                         if ui.small_button("✖").on_hover_text("Clear the choice").clicked() {
                             self.pending = None;
@@ -344,7 +397,11 @@ impl WorldMapPicker {
                     let button = egui::Button::new(egui::RichText::new("Select Location").strong());
                     let response = ui
                         .add_enabled(self.pending.is_some(), button)
-                        .on_hover_text("Puts the dungeon at the chosen spot (or in place of the chosen dungeon) and closes the map")
+                        .on_hover_text(format!(
+                            "Puts the {} at the chosen spot (or in place of the chosen {}) and closes the map",
+                            request.kind.word(),
+                            request.kind.replaced_word()
+                        ))
                         .on_disabled_hover_text("Click a free spot on the map first");
                     if response.clicked() {
                         selected = self.pending.take();
@@ -512,6 +569,16 @@ fn choice_at(request: &MapPickRequest<'_>, pixel: MapPixel) -> Result<MapChoice,
     if let Some((name, _)) = request.other_dungeons.iter().find(|(_, other)| *other == pixel) {
         return Err(format!("{name}, in this project, is already at {pixel}: choose another spot"));
     }
+    // A settlement can take the place of any of Daggerfall's locations.
+    if request.kind == PlacedKind::Settlement {
+        return match request.daggerfall_locations.iter().find(|location| location.map_pixel == pixel) {
+            Some(location) => Ok(MapChoice::Replace(DungeonReference::to_location(location), pixel)),
+            None => match request.world.locations_at(pixel).next() {
+                Some(location) => Err(format!("Daggerfall's {} is already at {pixel}", location.name)),
+                None => Ok(MapChoice::Spot(pixel)),
+            },
+        };
+    }
     let dungeon = request.daggerfall_dungeons.iter().find(|dungeon| dungeon.map_pixel == Some(pixel));
     match (dungeon, request.world.locations_at(pixel).next()) {
         (Some(dungeon), _) if dungeon.classic.is_some() => {
@@ -551,7 +618,7 @@ fn describe_spot(pixel: MapPixel, request: &MapPickRequest<'_>) -> String {
     } else if request.can_place() && !taken && request.world.region_at(pixel).is_some() {
         text.push_str(" · free");
     } else if request.can_place() && matches!(choice_at(request, pixel), Ok(MapChoice::Replace(..))) {
-        text.push_str(" · click to replace this dungeon");
+        text.push_str(&format!(" · click to replace this {}", request.kind.replaced_word()));
     }
     text
 }
@@ -573,10 +640,10 @@ fn suggestions(search: &str, request: &MapPickRequest<'_>) -> Vec<Suggestion> {
         }
     };
     for (name, pixel) in request.other_dungeons {
-        add(0, name, "your dungeon".to_string(), *pixel);
+        add(0, name, "in your project".to_string(), *pixel);
     }
     if let Some(pixel) = request.current.filter(|_| request.current_is_project_dungeon) {
-        add(0, request.dungeon_name, "this dungeon".to_string(), pixel);
+        add(0, request.dungeon_name, format!("this {}", request.kind.word()), pixel);
     }
     for location in &request.world.locations {
         let kind = location.location_type.map_or("Location", LocationType::name);

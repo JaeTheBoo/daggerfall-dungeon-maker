@@ -227,6 +227,9 @@ pub struct AssetCatalog {
     /// Models used outdoors, in at least one RMB block (buildings, walls,
     /// scenery and dungeon entrances seen from outside), most widely used first.
     pub exterior_models: Vec<ModelAsset>,
+    /// Models used inside buildings, in at least one RMB block (rooms, stairs,
+    /// furniture and the inside doors), most widely used first.
+    pub interior_models: Vec<ModelAsset>,
     /// Every model in `ARCH3D.BSA`, by id.
     pub all_model_ids: Vec<u32>,
     /// Non-marker flats used in at least one dungeon room, most widely used first.
@@ -240,7 +243,8 @@ pub struct AssetCatalog {
     room_model_positions: HashMap<u32, usize>,
     /// Description of every model that could be decoded, by model id.
     model_descriptions: HashMap<u32, ModelDescription>,
-    /// Where doors stand in each piece, learned from every room.
+    /// Where doors stand in each piece, learned from every dungeon room, and
+    /// where inside doors stand in the pieces of every building's inside.
     pub door_slots: DoorSlots,
     /// Openings of pieces that Daggerfall's own dungeons leave open. Learned
     /// in the background after the game data loads, so `None` until then.
@@ -256,6 +260,19 @@ struct ModelUsageCounter {
 }
 
 impl AssetCatalog {
+    /// Lists the images imported from mods (see [`crate::imported_images`]) among
+    /// all flats, each named after the mod it came from.
+    pub fn add_imported_flats<'source>(
+        &mut self,
+        images: impl IntoIterator<Item = (TextureKey, &'source str)>,
+    ) {
+        for (texture, source) in images {
+            if !self.all_flats.iter().any(|flat| flat.texture == texture) {
+                self.all_flats.push(FlatAsset { texture, room_count: 0, set_name: Some(source.to_string()) });
+            }
+        }
+    }
+
     /// Scans every RDB block in the library to build the catalog, and
     /// describes every model in `ARCH3D.BSA`.
     ///
@@ -291,12 +308,24 @@ impl AssetCatalog {
             }
             door_slots.learn(&Scene::from_rdb_block(&block), library);
         }
+        // Where the doors inside buildings stand in the pieces of their insides.
+        for name in library.rmb_block_names() {
+            let Ok(block) = library.rmb_block(&name) else { continue };
+            for record in 0..block.buildings.len() {
+                if block.buildings[record].has_interior() {
+                    let scene = crate::buildings::interior_layout(&block, record, library).scene;
+                    door_slots.learn_doors(&scene, library, |model_id| {
+                        crate::buildings::INTERIOR_DOOR_MODELS.contains(&model_id)
+                    });
+                }
+            }
+        }
 
         let room_models = most_used_first(model_usage);
         let room_model_positions =
             room_models.iter().enumerate().map(|(position, model)| (model.model_id, position)).collect();
 
-        let (exterior_models, outdoor_flat_archives) = exterior_assets(library);
+        let (exterior_models, interior_models, outdoor_flat_archives) = exterior_assets(library);
         // Every archive Daggerfall's cells use flats from, with the people and
         // nature archives they leave out; all of their images are listed.
         let flat_archives: BTreeSet<u16> = flat_usage
@@ -341,6 +370,7 @@ impl AssetCatalog {
         let mut catalog = Self {
             room_models,
             exterior_models,
+            interior_models,
             all_model_ids: library.model_ids(),
             flats,
             all_flats,
@@ -391,11 +421,14 @@ fn most_used_first(usage: BTreeMap<u32, ModelUsageCounter>) -> Vec<ModelAsset> {
     models
 }
 
-/// The models Daggerfall uses outdoors: those of every RMB block's
-/// buildings (seen from outside) and its loose models. Also the texture
-/// archives of the flats outdoors. Blocks that fail to parse are skipped and logged.
-fn exterior_assets(library: &Arena2Library) -> (Vec<ModelAsset>, BTreeSet<u16>) {
+/// The models Daggerfall uses outdoors (those of every RMB block's buildings
+/// seen from outside, and its loose models) and inside buildings (rooms,
+/// stairs, furniture and the inside doors), each most widely used first. Also
+/// the texture archives of the flats outdoors and inside buildings. Blocks
+/// that fail to parse are skipped and logged.
+fn exterior_assets(library: &Arena2Library) -> (Vec<ModelAsset>, Vec<ModelAsset>, BTreeSet<u16>) {
     let mut usage: BTreeMap<u32, ModelUsageCounter> = BTreeMap::new();
+    let mut inside_usage: BTreeMap<u32, ModelUsageCounter> = BTreeMap::new();
     let mut flat_archives = BTreeSet::new();
     for (block_index, name) in library.rmb_block_names().iter().enumerate() {
         let block = match library.rmb_block(name) {
@@ -411,8 +444,21 @@ fn exterior_assets(library: &Arena2Library) -> (Vec<ModelAsset>, BTreeSet<u16>) 
             counter.placement_count += 1;
         }
         flat_archives.extend(block.flats.iter().map(|flat| flat.texture.archive));
+        for building in &block.buildings {
+            let inside = &building.interior;
+            let doors = inside
+                .doors
+                .iter()
+                .map(|door| crate::buildings::INTERIOR_DOOR_MODEL_BASE + u32::from(door.model_index % 5));
+            for model_id in inside.models.iter().map(|model| model.model_id).chain(doors) {
+                let counter = inside_usage.entry(model_id).or_default();
+                counter.rooms.insert(block_index);
+                counter.placement_count += 1;
+            }
+            flat_archives.extend(inside.flats.iter().map(|flat| flat.texture.archive));
+        }
     }
-    (most_used_first(usage), flat_archives)
+    (most_used_first(usage), most_used_first(inside_usage), flat_archives)
 }
 
 /// Short human readable description of a flat texture.

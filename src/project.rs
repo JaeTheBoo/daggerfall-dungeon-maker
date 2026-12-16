@@ -23,13 +23,19 @@ use std::path::Path;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use crate::arena2::{region_name, DungeonDefinition, LocationType, MapPixel, TextureKey, WorldMap};
+use crate::arena2::{
+    region_name, DungeonDefinition, LocationBuilding, LocationDefinition, LocationType, MapPixel, RmbData,
+    TextureKey, WorldMap,
+};
 use crate::encounters::DungeonType;
+use crate::land::LandShape;
 use crate::music::DungeonSong;
 use crate::scene::{
     quarter_of, FlatData, LightData, ModelData, ObjectAction, ObjectFolder, ObjectId, PrefabMember, Scene,
     SceneObject, SceneObjectKind, ADDED_OBJECTS_GROUP,
 };
+
+mod outdoor_file;
 
 /// File extension of project files, without the dot.
 pub const PROJECT_FILE_EXTENSION: &str = "ddm";
@@ -217,6 +223,16 @@ impl DungeonReference {
     pub fn label(&self) -> String {
         format!("{} ({})", self.name, region_name(self.region_index))
     }
+
+    /// Refers to the location `definition`.
+    pub fn to_location(definition: &LocationDefinition) -> Self {
+        Self { region_index: definition.region_index, name: definition.name.clone() }
+    }
+
+    /// Whether this refers to the location `definition`.
+    pub fn is_location(&self, definition: &LocationDefinition) -> bool {
+        self.region_index == definition.region_index && self.name == definition.name
+    }
 }
 
 impl DungeonLocation {
@@ -312,6 +328,193 @@ impl ProjectDungeonRoom {
     }
 }
 
+/// A settlement belonging to the project: a location of the world (a town,
+/// home, temple, tavern…) with a grid of outdoor cells (RMB blocks) above
+/// ground, and where it goes on the world map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectSettlement {
+    pub id: ItemId,
+    pub name: String,
+    /// The Daggerfall location this one was copied from.
+    pub based_on: Option<LocationReference>,
+    /// Cells from west to east.
+    pub width: usize,
+    /// Cells from south to north.
+    pub height: usize,
+    /// Its cells, row by row from the south, each row from the west
+    /// (`width * height` of them, as a location lists its blocks).
+    pub cells: Vec<SettlementCell>,
+    /// The location's list of buildings, from which its cells' named
+    /// buildings (shops, taverns, temples…) take their name, faction and
+    /// quality, each the next unused one of its type (see
+    /// [`crate::buildings::settlement_buildings`]).
+    pub buildings: Vec<LocationBuilding>,
+    /// Where it goes in the world and how it appears there.
+    pub location: SettlementLocation,
+    /// How the land under and round it is raised and lowered (see [`crate::land`]).
+    pub land: LandShape,
+}
+
+/// One square of a settlement's grid.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SettlementCell {
+    /// The outdoor cell (RMB block) there, for example `CUSTAA05.RMB`; empty
+    /// for a square not filled yet.
+    pub block_name: String,
+    /// The project outdoor cell used there, or `None` for the Daggerfall cell `block_name`.
+    pub cell: Option<ItemId>,
+}
+
+impl SettlementCell {
+    /// The Daggerfall cell `block_name`.
+    pub fn daggerfall(block_name: &str) -> Self {
+        Self { block_name: block_name.to_string(), cell: None }
+    }
+
+    /// Whether nothing fills the square yet.
+    pub fn is_empty(&self) -> bool {
+        self.block_name.is_empty() && self.cell.is_none()
+    }
+}
+
+/// Where a project settlement goes in the world, and how it appears there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettlementLocation {
+    /// Its spot on the world map, or `None` until the user places it.
+    pub map_pixel: Option<MapPixel>,
+    /// Its kind (city, village, tavern, temple…), which its icon on the travel map shows.
+    pub location_type: LocationType,
+    /// Whether the travel map shows it from the start of the game.
+    pub discovered: bool,
+    /// Whether it is a port town, whose bank sells ships.
+    pub port_town: bool,
+    /// The Daggerfall location it takes the place of, at its spot on the
+    /// map; `None` for a new location of its own.
+    pub replaces: Option<LocationReference>,
+    /// The Daggerfall dungeon under it, which its dungeon doors lead into; `None` for none.
+    pub dungeon: Option<DungeonReference>,
+}
+
+impl Default for SettlementLocation {
+    fn default() -> Self {
+        Self {
+            map_pixel: None,
+            location_type: LocationType::Village,
+            discovered: true,
+            port_town: false,
+            replaces: None,
+            dungeon: None,
+        }
+    }
+}
+
+/// Names one of Daggerfall's locations, by region and name (a settlement or a dungeon).
+pub type LocationReference = DungeonReference;
+
+impl ProjectSettlement {
+    /// The square at `column` (from the west) and `row` (from the south), if on the grid.
+    pub fn cell_at(&self, column: usize, row: usize) -> Option<&SettlementCell> {
+        (column < self.width && row < self.height)
+            .then(|| self.cells.get(row * self.width + column))
+            .flatten()
+    }
+
+    /// Changes the grid's size to `width` × `height` (each 1 to
+    /// [`MAX_SETTLEMENT_SIDE`]), keeping every cell at its column and row;
+    /// new squares are empty.
+    pub fn resize(&mut self, width: usize, height: usize) {
+        let (width, height) = (width.clamp(1, MAX_SETTLEMENT_SIDE), height.clamp(1, MAX_SETTLEMENT_SIDE));
+        let mut cells = vec![SettlementCell::default(); width * height];
+        for row in 0..height.min(self.height) {
+            for column in 0..width.min(self.width) {
+                if let Some(cell) = self.cell_at(column, row) {
+                    cells[row * width + column] = cell.clone();
+                }
+            }
+        }
+        (self.width, self.height, self.cells) = (width, height, cells);
+    }
+
+    /// The Daggerfall block names of its cells, in its order (empty for empty squares).
+    pub fn block_names(&self) -> Vec<String> {
+        self.cells.iter().map(|cell| cell.block_name.clone()).collect()
+    }
+
+    /// A copy, called `name`, of Daggerfall's location `definition`, with
+    /// `dungeon` under it if it has one; not placed (the original's spot is taken).
+    pub fn copied_from(
+        id: ItemId,
+        name: &str,
+        definition: &LocationDefinition,
+        dungeon: Option<&DungeonDefinition>,
+    ) -> Self {
+        let exterior = &definition.exterior;
+        let (width, height) = (exterior.width.max(1), exterior.height.max(1));
+        let mut cells: Vec<SettlementCell> =
+            exterior.block_names.iter().map(|block_name| SettlementCell::daggerfall(block_name)).collect();
+        cells.resize(width * height, SettlementCell::default());
+        Self {
+            id,
+            name: name.to_string(),
+            based_on: Some(LocationReference::to_location(definition)),
+            width,
+            height,
+            cells,
+            buildings: exterior.buildings.clone(),
+            location: SettlementLocation {
+                map_pixel: None,
+                location_type: definition.location_type.unwrap_or(LocationType::Village),
+                discovered: definition.discovered,
+                port_town: exterior.port_town,
+                replaces: None,
+                dungeon: dungeon.map(DungeonReference::to),
+            },
+            land: LandShape::default(),
+        }
+    }
+}
+
+/// The most cells along each side of a settlement (Daggerfall's largest cities have 8).
+pub const MAX_SETTLEMENT_SIDE: usize = 8;
+
+/// An outdoor cell (RMB block) belonging to the project: a square of a
+/// settlement, with its buildings (outside and inside), loose models and
+/// flats, ground and trees.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectOutdoorCell {
+    /// Kept in the file, like a room's, so settlements can refer to it.
+    pub id: ItemId,
+    pub name: String,
+    /// The Daggerfall cell it was copied from, for example `TVRNAL01.RMB`.
+    pub based_on: Option<String>,
+    /// The cell as the game reads it.
+    pub data: RmbData,
+    /// How the land under it is raised and lowered, by the corners of its
+    /// ground tiles from its south-west corner (0 to 16 each way); a
+    /// settlement it is in stands on it (see [`crate::land::cells_land`]).
+    pub land: LandShape,
+}
+
+impl ProjectOutdoorCell {
+    /// The block name it goes by: in the editor, where settlements and the
+    /// game data reader find it, and in an exported mod (see [`outdoor_block_name`]).
+    pub fn block_name(&self) -> String {
+        outdoor_block_name(self.id)
+    }
+}
+
+/// The block name of the project outdoor cell `id`: made from its id, so it
+/// stays the same from one export to the next, in Daggerfall's 8.3 form, and
+/// starting with letters none of Daggerfall's outdoor cells start with
+/// (Daggerfall Unity swaps an unknown name for one of its own cells' with the
+/// same first four letters), for example `DDM00017.RMB`.
+pub fn outdoor_block_name(id: ItemId) -> String {
+    format!("{OUTDOOR_BLOCK_PREFIX}{:05}.RMB", id % 100_000)
+}
+
+/// What the block names of the project's outdoor cells start with.
+pub const OUTDOOR_BLOCK_PREFIX: &str = "DDM";
+
 /// A folder the user created to organise the project.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectFolder {
@@ -326,6 +529,8 @@ pub enum ProjectEntry {
     Folder(ProjectFolder),
     Room(ProjectRoom),
     Dungeon(ProjectDungeon),
+    Settlement(ProjectSettlement),
+    OutdoorCell(ProjectOutdoorCell),
 }
 
 impl ProjectEntry {
@@ -335,6 +540,8 @@ impl ProjectEntry {
             Self::Folder(folder) => folder.id,
             Self::Room(room) => room.id,
             Self::Dungeon(dungeon) => dungeon.id,
+            Self::Settlement(settlement) => settlement.id,
+            Self::OutdoorCell(cell) => cell.id,
         }
     }
 
@@ -344,6 +551,8 @@ impl ProjectEntry {
             Self::Folder(folder) => &folder.name,
             Self::Room(room) => &room.name,
             Self::Dungeon(dungeon) => &dungeon.name,
+            Self::Settlement(settlement) => &settlement.name,
+            Self::OutdoorCell(cell) => &cell.name,
         }
     }
 
@@ -353,6 +562,8 @@ impl ProjectEntry {
             Self::Folder(folder) => &mut folder.name,
             Self::Room(room) => &mut room.name,
             Self::Dungeon(dungeon) => &mut dungeon.name,
+            Self::Settlement(settlement) => &mut settlement.name,
+            Self::OutdoorCell(cell) => &mut cell.name,
         }
     }
 
@@ -455,6 +666,123 @@ impl Project {
             ProjectEntry::Dungeon(dungeon) => Some(dungeon),
             _ => None,
         }
+    }
+
+    /// The settlement with `id`.
+    pub fn settlement(&self, id: ItemId) -> Option<&ProjectSettlement> {
+        match self.find(id)? {
+            ProjectEntry::Settlement(settlement) => Some(settlement),
+            _ => None,
+        }
+    }
+
+    /// The settlement with `id`, for changing it.
+    pub fn settlement_mut(&mut self, id: ItemId) -> Option<&mut ProjectSettlement> {
+        match self.find_mut(id)? {
+            ProjectEntry::Settlement(settlement) => Some(settlement),
+            _ => None,
+        }
+    }
+
+    /// Every project settlement, in tree order.
+    pub fn settlements(&self) -> Vec<&ProjectSettlement> {
+        let mut settlements = Vec::new();
+        collect_settlements(&self.entries, &mut settlements);
+        settlements
+    }
+
+    /// The name and map spot of every placed project settlement except `except`.
+    pub fn placed_settlements(&self, except: Option<ItemId>) -> Vec<(&str, MapPixel)> {
+        self.settlements()
+            .into_iter()
+            .filter(|settlement| Some(settlement.id) != except)
+            .filter_map(|settlement| Some((settlement.name.as_str(), settlement.location.map_pixel?)))
+            .collect()
+    }
+
+    /// The name and map spot of every placed project dungeon and settlement
+    /// except `except`: two locations cannot share a spot.
+    pub fn placed_locations(&self, except: Option<ItemId>) -> Vec<(&str, MapPixel)> {
+        let mut placed = self.placed_dungeons(except);
+        placed.extend(self.placed_settlements(except));
+        placed
+    }
+
+    /// Adds a settlement called `name` at the top level, of one empty
+    /// square, not placed, and returns its id.
+    pub fn add_empty_settlement(&mut self, name: &str) -> ItemId {
+        let id = self.new_id();
+        let settlement = ProjectSettlement {
+            id,
+            name: name.trim().to_string(),
+            based_on: None,
+            width: 1,
+            height: 1,
+            cells: vec![SettlementCell::default()],
+            buildings: Vec::new(),
+            location: SettlementLocation::default(),
+            land: LandShape::default(),
+        };
+        self.add(ProjectEntry::Settlement(settlement), None);
+        id
+    }
+
+    /// The project outdoor cell with `id`, if there is one.
+    pub fn outdoor_cell(&self, id: ItemId) -> Option<&ProjectOutdoorCell> {
+        match self.find(id) {
+            Some(ProjectEntry::OutdoorCell(cell)) => Some(cell),
+            _ => None,
+        }
+    }
+
+    /// The project outdoor cell with `id`, for changing it.
+    pub fn outdoor_cell_mut(&mut self, id: ItemId) -> Option<&mut ProjectOutdoorCell> {
+        match self.find_mut(id) {
+            Some(ProjectEntry::OutdoorCell(cell)) => Some(cell),
+            _ => None,
+        }
+    }
+
+    /// Every project outdoor cell, in tree order.
+    pub fn outdoor_cells(&self) -> Vec<&ProjectOutdoorCell> {
+        let mut cells = Vec::new();
+        collect_outdoor_cells(&self.entries, &mut cells);
+        cells
+    }
+
+    /// Adds an outdoor cell called `name` at the top level, holding `data`
+    /// (copied from the Daggerfall cell `based_on`, if it was), and returns its id.
+    pub fn add_outdoor_cell(&mut self, name: &str, based_on: Option<String>, data: RmbData) -> ItemId {
+        let id = self.new_id();
+        let cell = ProjectOutdoorCell {
+            id,
+            name: name.trim().to_string(),
+            based_on,
+            data,
+            land: LandShape::default(),
+        };
+        self.add(ProjectEntry::OutdoorCell(cell), None);
+        id
+    }
+
+    /// Names of the settlements that use the project outdoor cell `cell_id`.
+    pub fn settlements_using(&self, cell_id: ItemId) -> Vec<&str> {
+        self.settlements()
+            .into_iter()
+            .filter(|settlement| settlement.cells.iter().any(|cell| cell.cell == Some(cell_id)))
+            .map(|settlement| settlement.name.as_str())
+            .collect()
+    }
+
+    /// Empties every settlement square that uses the project outdoor cell `cell_id`.
+    pub fn stop_using_outdoor_cell(&mut self, cell_id: ItemId) {
+        for_each_settlement_mut(&mut self.entries, &mut |settlement| {
+            for cell in &mut settlement.cells {
+                if cell.cell == Some(cell_id) {
+                    *cell = SettlementCell::default();
+                }
+            }
+        });
     }
 
     /// Adds `entry` at the end of the folder `parent`, or at the top level if
@@ -630,6 +958,13 @@ impl Project {
                     self.entries.push(ProjectEntry::Room(room));
                 }
             }
+            ProjectEntry::OutdoorCell(cell) => cell.id = copy_id,
+            ProjectEntry::Settlement(settlement) => {
+                settlement.id = copy_id;
+                // Two locations cannot share a spot on the map.
+                settlement.location.map_pixel = None;
+                settlement.location.replaces = None;
+            }
             ProjectEntry::Folder(_) => unreachable!("folders are filtered out above"),
         }
         let list = list_containing_mut(&mut self.entries, id)?;
@@ -665,17 +1000,19 @@ impl Project {
             .collect()
     }
 
-    /// The project's cells that hold model `model_id`, with how many copies each holds.
+    /// The project's cells (dungeon cells and outdoor cells) that hold model
+    /// `model_id`, with how many copies each holds.
     pub fn rooms_using_model(&self, model_id: u32) -> Vec<(&str, usize)> {
         let mut rooms = Vec::new();
         collect_rooms(&self.entries, &mut rooms);
-        rooms
+        let rooms = rooms.into_iter().map(|room| {
+            (room.name.as_str(), room.objects.iter().filter(|object| object.is_model(model_id)).count())
+        });
+        let cells = self
+            .outdoor_cells()
             .into_iter()
-            .map(|room| {
-                (room.name.as_str(), room.objects.iter().filter(|object| object.is_model(model_id)).count())
-            })
-            .filter(|&(_, count)| count > 0)
-            .collect()
+            .map(|cell| (cell.name.as_str(), cell.data.model_count(model_id)));
+        rooms.chain(cells).filter(|&(_, count)| count > 0).collect()
     }
 
     /// Removes every copy of model `model_id` from the project's cells (and
@@ -700,6 +1037,12 @@ impl Project {
             }
             removed += gone.len();
         });
+        let ids: Vec<ItemId> = self.outdoor_cells().iter().map(|cell| cell.id).collect();
+        for id in ids {
+            if let Some(cell) = self.outdoor_cell_mut(id) {
+                removed += cell.data.remove_model(model_id);
+            }
+        }
         removed
     }
 
@@ -714,15 +1057,21 @@ impl Project {
         });
     }
 
-    /// The entries saving the room or dungeon `id` saves: the item itself and,
-    /// for a dungeon, the project rooms it uses.
+    /// The entries saving the item `id` saves: the item itself and, for a
+    /// dungeon, the project rooms it uses, or for a settlement, its project outdoor cells.
     pub fn item_and_its_rooms(&self, id: ItemId) -> Vec<ItemId> {
         let mut ids = vec![id];
+        let mut used = Vec::new();
         if let Some(dungeon) = self.dungeon(id) {
-            for room_id in dungeon.rooms.iter().filter_map(|placement| placement.room) {
-                if !ids.contains(&room_id) {
-                    ids.push(room_id);
-                }
+            used.extend(dungeon.rooms.iter().filter_map(|placement| placement.room));
+        }
+        // A settlement saves its own outdoor cells with it.
+        if let Some(settlement) = self.settlement(id) {
+            used.extend(settlement.cells.iter().filter_map(|cell| cell.cell));
+        }
+        for used_id in used {
+            if !ids.contains(&used_id) {
+                ids.push(used_id);
             }
         }
         ids
@@ -785,7 +1134,8 @@ impl Project {
         let mut project = Project::default();
         // Rooms keep their saved ids; everything else is numbered after them.
         project.next_id = file.entries.iter().map(EntryFile::largest_room_id).max().unwrap_or(0);
-        project.entries = file.entries.into_iter().map(|entry| entry.into_entry(&mut project)).collect();
+        project.entries =
+            file.entries.into_iter().map(|entry| entry.into_entry(&mut project)).collect::<Result<_, _>>()?;
         project.mod_details = file.mod_details.unwrap_or_default();
         // A dungeon whose room is missing from the file falls back to the Daggerfall room.
         let mut room_ids = Vec::new();
@@ -794,6 +1144,22 @@ impl Project {
             for placement in &mut dungeon.rooms {
                 if placement.room.is_some_and(|room_id| !room_ids.contains(&room_id)) {
                     placement.room = None;
+                }
+            }
+        });
+        // A settlement square whose outdoor cell is missing from the file is empty;
+        // the others go by their cells' block names (made from their ids).
+        let cell_names: std::collections::HashMap<ItemId, String> =
+            project.outdoor_cells().into_iter().map(|cell| (cell.id, cell.block_name())).collect();
+        for_each_settlement_mut(&mut project.entries, &mut |settlement| {
+            for square in &mut settlement.cells {
+                if let Some(cell_id) = square.cell {
+                    *square = match cell_names.get(&cell_id) {
+                        Some(block_name) => {
+                            SettlementCell { block_name: block_name.clone(), cell: Some(cell_id) }
+                        }
+                        None => SettlementCell::default(),
+                    };
                 }
             }
         });
@@ -895,7 +1261,43 @@ fn collect_dungeons<'project>(
         match entry {
             ProjectEntry::Folder(folder) => collect_dungeons(&folder.entries, dungeons),
             ProjectEntry::Dungeon(dungeon) => dungeons.push(dungeon),
-            ProjectEntry::Room(_) => {}
+            ProjectEntry::Room(_) | ProjectEntry::Settlement(_) | ProjectEntry::OutdoorCell(_) => {}
+        }
+    }
+}
+
+fn collect_settlements<'project>(
+    entries: &'project [ProjectEntry],
+    settlements: &mut Vec<&'project ProjectSettlement>,
+) {
+    for entry in entries {
+        match entry {
+            ProjectEntry::Folder(folder) => collect_settlements(&folder.entries, settlements),
+            ProjectEntry::Settlement(settlement) => settlements.push(settlement),
+            ProjectEntry::Room(_) | ProjectEntry::Dungeon(_) | ProjectEntry::OutdoorCell(_) => {}
+        }
+    }
+}
+
+fn collect_outdoor_cells<'project>(
+    entries: &'project [ProjectEntry],
+    cells: &mut Vec<&'project ProjectOutdoorCell>,
+) {
+    for entry in entries {
+        match entry {
+            ProjectEntry::Folder(folder) => collect_outdoor_cells(&folder.entries, cells),
+            ProjectEntry::OutdoorCell(cell) => cells.push(cell),
+            ProjectEntry::Room(_) | ProjectEntry::Dungeon(_) | ProjectEntry::Settlement(_) => {}
+        }
+    }
+}
+
+fn for_each_settlement_mut(entries: &mut [ProjectEntry], action: &mut impl FnMut(&mut ProjectSettlement)) {
+    for entry in entries {
+        match entry {
+            ProjectEntry::Folder(folder) => for_each_settlement_mut(&mut folder.entries, action),
+            ProjectEntry::Settlement(settlement) => action(settlement),
+            ProjectEntry::Room(_) | ProjectEntry::Dungeon(_) | ProjectEntry::OutdoorCell(_) => {}
         }
     }
 }
@@ -905,7 +1307,7 @@ fn for_each_dungeon_mut(entries: &mut [ProjectEntry], action: &mut impl FnMut(&m
         match entry {
             ProjectEntry::Folder(folder) => for_each_dungeon_mut(&mut folder.entries, action),
             ProjectEntry::Dungeon(dungeon) => action(dungeon),
-            ProjectEntry::Room(_) => {}
+            ProjectEntry::Room(_) | ProjectEntry::Settlement(_) | ProjectEntry::OutdoorCell(_) => {}
         }
     }
 }
@@ -915,7 +1317,7 @@ fn collect_rooms<'project>(entries: &'project [ProjectEntry], rooms: &mut Vec<&'
         match entry {
             ProjectEntry::Folder(folder) => collect_rooms(&folder.entries, rooms),
             ProjectEntry::Room(room) => rooms.push(room),
-            ProjectEntry::Dungeon(_) => {}
+            ProjectEntry::Dungeon(_) | ProjectEntry::Settlement(_) | ProjectEntry::OutdoorCell(_) => {}
         }
     }
 }
@@ -925,7 +1327,7 @@ fn for_each_room_mut(entries: &mut [ProjectEntry], action: &mut impl FnMut(&mut 
         match entry {
             ProjectEntry::Folder(folder) => for_each_room_mut(&mut folder.entries, action),
             ProjectEntry::Room(room) => action(room),
-            ProjectEntry::Dungeon(_) => {}
+            ProjectEntry::Dungeon(_) | ProjectEntry::Settlement(_) | ProjectEntry::OutdoorCell(_) => {}
         }
     }
 }
@@ -935,7 +1337,7 @@ fn collect_room_ids(entries: &[ProjectEntry], ids: &mut Vec<ItemId>) {
         match entry {
             ProjectEntry::Folder(folder) => collect_room_ids(&folder.entries, ids),
             ProjectEntry::Room(room) => ids.push(room.id),
-            ProjectEntry::Dungeon(_) => {}
+            ProjectEntry::Dungeon(_) | ProjectEntry::Settlement(_) | ProjectEntry::OutdoorCell(_) => {}
         }
     }
 }
@@ -998,6 +1400,166 @@ enum EntryFile {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         location: Option<Box<LocationFile>>,
     },
+    Settlement {
+        name: String,
+        /// The Daggerfall location it was copied from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        based_on: Option<DungeonReferenceFile>,
+        width: usize,
+        height: usize,
+        /// Its squares, row by row from the south, each row from the west.
+        cells: Vec<SettlementCellFile>,
+        /// The location's list of buildings.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        buildings: Vec<BuildingFile>,
+        location: Box<SettlementLocationFile>,
+        /// How its land is raised and lowered; absent for flat land.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        land: Option<LandFile>,
+    },
+    OutdoorCell {
+        /// Referred to by the settlements that use the cell.
+        id: ItemId,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        based_on: Option<String>,
+        cell: Box<outdoor_file::OutdoorCellFile>,
+        /// How the land under it is raised and lowered; absent for flat land.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        land: Option<LandFile>,
+    },
+}
+
+/// The shape of a settlement's or outdoor cell's land: the height of each
+/// corner of its ground tiles, in whole centimetres, over the smallest
+/// rectangle holding every raised or lowered corner.
+#[derive(Serialize, Deserialize)]
+struct LandFile {
+    /// The rectangle's south-west corner: its column from the settlement's
+    /// (or cell's) west edge and its row from its south edge.
+    west: i32,
+    south: i32,
+    /// One line per row, from the south: each corner's height, from the west.
+    rows: Vec<String>,
+}
+
+impl LandFile {
+    fn of(shape: &LandShape) -> Option<Self> {
+        let corners: Vec<((i32, i32), i32)> = shape
+            .corners()
+            .map(|(corner, height)| (corner, (height * 100.0).round() as i32))
+            .filter(|&(_, centimetres)| centimetres != 0)
+            .collect();
+        let west = corners.iter().map(|&((column, _), _)| column).min()?;
+        let east = corners.iter().map(|&((column, _), _)| column).max()?;
+        let south = corners.iter().map(|&((_, row), _)| row).min()?;
+        let north = corners.iter().map(|&((_, row), _)| row).max()?;
+        let width = (east - west + 1) as usize;
+        let mut rows = vec![vec![0; width]; (north - south + 1) as usize];
+        for ((column, row), centimetres) in corners {
+            rows[(row - south) as usize][(column - west) as usize] = centimetres;
+        }
+        let rows = rows
+            .into_iter()
+            .map(|row| row.iter().map(i32::to_string).collect::<Vec<_>>().join(" "))
+            .collect();
+        Some(Self { west, south, rows })
+    }
+
+    fn into_shape(self) -> Result<LandShape, String> {
+        let mut shape = LandShape::default();
+        for (row, line) in (self.south..).zip(&self.rows) {
+            for (column, word) in (self.west..).zip(line.split_whitespace()) {
+                let centimetres: i32 = word
+                    .parse()
+                    .map_err(|_| format!("its land has a height that is not a number: {word}"))?;
+                shape.set(column, row, centimetres as f32 / 100.0);
+            }
+        }
+        Ok(shape)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SettlementCellFile {
+    /// The RMB block there; absent for an empty square.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    block: String,
+    /// Id of the project outdoor cell used there; absent for the Daggerfall cell `block`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cell: Option<ItemId>,
+}
+
+/// One building of a location's list.
+#[derive(Serialize, Deserialize)]
+struct BuildingFile {
+    /// Building type number (Daggerfall Unity's `BuildingTypes`).
+    #[serde(rename = "type")]
+    building_type: u8,
+    name_seed: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    faction: u16,
+    #[serde(default, skip_serializing_if = "is_zero_i16")]
+    sector: i16,
+    quality: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SettlementLocationFile {
+    /// Map pixel `[x, y]`; absent until the settlement is placed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    map_pixel: Option<[i32; 2]>,
+    /// Location type name, for example "Village".
+    location_type: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    discovered: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    port_town: bool,
+    /// The Daggerfall location it replaces; absent for a new location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces: Option<DungeonReferenceFile>,
+    /// The Daggerfall dungeon under it; absent for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dungeon: Option<DungeonReferenceFile>,
+}
+
+impl DungeonReferenceFile {
+    fn of(reference: &DungeonReference) -> Self {
+        Self { region: reference.region_index, name: reference.name.clone() }
+    }
+
+    fn into_reference(self) -> DungeonReference {
+        DungeonReference { region_index: self.region, name: self.name }
+    }
+}
+
+impl SettlementLocationFile {
+    fn of(location: &SettlementLocation) -> Self {
+        Self {
+            map_pixel: location.map_pixel.map(|pixel| [pixel.x, pixel.y]),
+            location_type: location.location_type.name().to_string(),
+            discovered: location.discovered,
+            port_town: location.port_town,
+            replaces: location.replaces.as_ref().map(DungeonReferenceFile::of),
+            dungeon: location.dungeon.as_ref().map(DungeonReferenceFile::of),
+        }
+    }
+
+    fn into_location(self) -> SettlementLocation {
+        SettlementLocation {
+            map_pixel: self.map_pixel.map(|[x, y]| MapPixel::new(x, y)),
+            location_type: LocationType::from_name(&self.location_type)
+                .unwrap_or(SettlementLocation::default().location_type),
+            discovered: self.discovered,
+            port_town: self.port_town,
+            replaces: self.replaces.map(DungeonReferenceFile::into_reference),
+            dungeon: self.dungeon.map(DungeonReferenceFile::into_reference),
+        }
+    }
+}
+
+fn is_zero_i16(value: &i16) -> bool {
+    *value == 0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1227,6 +1789,37 @@ impl EntryFile {
                     .collect(),
                 location: Some(Box::new(LocationFile::from_location(&dungeon.location))),
             },
+            ProjectEntry::Settlement(settlement) => Self::Settlement {
+                name: settlement.name.clone(),
+                based_on: settlement.based_on.as_ref().map(DungeonReferenceFile::of),
+                width: settlement.width,
+                height: settlement.height,
+                cells: settlement
+                    .cells
+                    .iter()
+                    .map(|cell| SettlementCellFile { block: cell.block_name.clone(), cell: cell.cell })
+                    .collect(),
+                buildings: settlement
+                    .buildings
+                    .iter()
+                    .map(|building| BuildingFile {
+                        building_type: building.building_type,
+                        name_seed: building.name_seed,
+                        faction: building.faction_id,
+                        sector: building.sector,
+                        quality: building.quality,
+                    })
+                    .collect(),
+                location: Box::new(SettlementLocationFile::of(&settlement.location)),
+                land: LandFile::of(&settlement.land),
+            },
+            ProjectEntry::OutdoorCell(cell) => Self::OutdoorCell {
+                id: cell.id,
+                name: cell.name.clone(),
+                based_on: cell.based_on.clone(),
+                cell: Box::new(outdoor_file::OutdoorCellFile::of(&cell.data)),
+                land: LandFile::of(&cell.land),
+            },
         }
     }
 
@@ -1235,16 +1828,20 @@ impl EntryFile {
         match self {
             Self::Folder { entries, .. } => entries.iter().map(Self::largest_room_id).max().unwrap_or(0),
             Self::Room { id, .. } => *id,
-            Self::Dungeon { .. } => 0,
+            Self::OutdoorCell { id, .. } => *id,
+            Self::Dungeon { .. } | Self::Settlement { .. } => 0,
         }
     }
 
-    fn into_entry(self, project: &mut Project) -> ProjectEntry {
-        match self {
+    fn into_entry(self, project: &mut Project) -> Result<ProjectEntry, String> {
+        Ok(match self {
             Self::Folder { name, entries } => ProjectEntry::Folder(ProjectFolder {
                 id: project.new_id(),
                 name,
-                entries: entries.into_iter().map(|entry| entry.into_entry(project)).collect(),
+                entries: entries
+                    .into_iter()
+                    .map(|entry| entry.into_entry(project))
+                    .collect::<Result<_, _>>()?,
             }),
             Self::Room { id, name, based_on, category, objects } => ProjectEntry::Room(ProjectRoom {
                 // Rooms saved without an id (id 0) get a new one.
@@ -1286,7 +1883,65 @@ impl EntryFile {
                     location: location.map(|location| location.into_location()).unwrap_or_default(),
                 })
             }
-        }
+            Self::Settlement { name, based_on, width, height, cells, buildings, location, land } => {
+                let land = match land {
+                    Some(land) => land.into_shape().map_err(|error| format!("settlement {name}: {error}"))?,
+                    None => LandShape::default(),
+                };
+                let mut settlement = ProjectSettlement {
+                    id: project.new_id(),
+                    name,
+                    based_on: based_on.map(DungeonReferenceFile::into_reference),
+                    width,
+                    height,
+                    cells: cells
+                        .into_iter()
+                        .map(|cell| SettlementCell { block_name: cell.block, cell: cell.cell })
+                        .collect(),
+                    buildings: buildings
+                        .into_iter()
+                        .map(|building| LocationBuilding {
+                            name_seed: building.name_seed,
+                            faction_id: building.faction,
+                            sector: building.sector,
+                            building_type: building.building_type,
+                            quality: building.quality,
+                        })
+                        .collect(),
+                    location: location.into_location(),
+                    land,
+                };
+                // A grid of another size than its cells (a file edited by hand) is made whole.
+                if settlement.cells.len() != settlement.width * settlement.height
+                    || settlement.width == 0
+                    || settlement.height == 0
+                {
+                    let (width, height) = (settlement.width.max(1), settlement.height.max(1));
+                    settlement.cells.resize(settlement.width * settlement.height, SettlementCell::default());
+                    settlement.resize(width, height);
+                }
+                ProjectEntry::Settlement(settlement)
+            }
+            Self::OutdoorCell { id, name, based_on, cell, land } => {
+                let data = cell
+                    .into_data()
+                    .map_err(|error| format!("its outdoor cell {name} is damaged ({error})"))?;
+                let land = match land {
+                    Some(land) => {
+                        land.into_shape().map_err(|error| format!("outdoor cell {name}: {error}"))?
+                    }
+                    None => LandShape::default(),
+                };
+                ProjectEntry::OutdoorCell(ProjectOutdoorCell {
+                    // Cells saved without an id (id 0) get a new one.
+                    id: if id == 0 { project.new_id() } else { id },
+                    name,
+                    based_on,
+                    data,
+                    land,
+                })
+            }
+        })
     }
 }
 
@@ -1737,6 +2392,70 @@ mod tests {
         assert!(project.has_item_named("great hall"));
         assert!(project.has_item_named("DEEP VAULT "));
         assert!(!project.has_item_named("Deep"));
+    }
+
+    #[test]
+    fn settlements_are_saved_and_resized_keeping_their_cells() {
+        let mut project = Project::default();
+        let id = project.add_empty_settlement(" Newtown ");
+        {
+            let settlement = project.settlement_mut(id).unwrap();
+            assert_eq!(settlement.name, "Newtown");
+            assert_eq!((settlement.width, settlement.height, settlement.cells.len()), (1, 1, 1));
+            assert!(settlement.cells[0].is_empty());
+            settlement.resize(2, 2);
+            settlement.cells[0] = SettlementCell::daggerfall("TVRNAL01.RMB");
+            settlement.cells[3] = SettlementCell::daggerfall("GENRAL02.RMB");
+            settlement.buildings.push(LocationBuilding {
+                name_seed: 4321,
+                faction_id: 21,
+                sector: 3,
+                building_type: 15,
+                quality: 12,
+            });
+            settlement.location = SettlementLocation {
+                map_pixel: Some(MapPixel::new(120, 340)),
+                location_type: LocationType::City,
+                discovered: true,
+                port_town: true,
+                replaces: Some(DungeonReference { region_index: 17, name: "Old Town".to_string() }),
+                dungeon: Some(DungeonReference { region_index: 17, name: "Old Vault".to_string() }),
+            };
+            settlement.based_on = Some(DungeonReference { region_index: 5, name: "Somewhere".to_string() });
+            // Land raised and lowered round and under it, saved to the centimetre.
+            settlement.land.set(-5, 3, 2.5);
+            settlement.land.set(10, 20, -1.25);
+            settlement.land.set(11, 20, 0.004);
+        }
+        let saved = project.settlement(id).unwrap().clone();
+        let loaded = Project::from_file_text(&project.to_file_text()).unwrap();
+        let settlement = loaded.settlements()[0];
+        assert_eq!(ProjectSettlement { id: settlement.id, ..saved.clone() }, *settlement);
+        assert_eq!((settlement.land.height(-5, 3), settlement.land.shaped_corners()), (2.5, 2));
+        // An outdoor cell's land is saved with it too; flat land is not written.
+        let hill = project.add_outdoor_cell("Hill", None, crate::arena2::RmbData::empty());
+        let flat = project.add_outdoor_cell("Flat", None, crate::arena2::RmbData::empty());
+        project.outdoor_cell_mut(hill).unwrap().land.set(16, 0, 3.5);
+        let text = project.to_file_text();
+        let loaded = Project::from_file_text(&text).unwrap();
+        assert_eq!(loaded.outdoor_cell(hill).unwrap().land.height(16, 0), 3.5);
+        assert!(loaded.outdoor_cell(flat).unwrap().land.is_flat());
+        assert_eq!(text.matches("\"land\"").count(), 2, "the settlement's land and the hill's");
+
+        // Growing keeps each cell at its column and row; shrinking drops what is outside.
+        let mut grown = saved.clone();
+        grown.resize(3, 2);
+        assert_eq!(grown.cell_at(0, 0).unwrap().block_name, "TVRNAL01.RMB");
+        assert_eq!(grown.cell_at(1, 1).unwrap().block_name, "GENRAL02.RMB");
+        assert!(grown.cell_at(2, 0).unwrap().is_empty());
+        let mut shrunk = saved;
+        shrunk.resize(1, 1);
+        assert_eq!(shrunk.block_names(), ["TVRNAL01.RMB"]);
+        // A copy is not placed, as two locations cannot share a spot.
+        let copy = project.duplicate(id).unwrap();
+        let copy = project.settlement(copy).unwrap();
+        assert_eq!((copy.location.map_pixel, copy.location.replaces.as_ref()), (None, None));
+        assert_eq!(copy.name, "Newtown-Copy");
     }
 
     #[test]

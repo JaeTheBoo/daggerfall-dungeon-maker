@@ -24,14 +24,20 @@
 //! size ([`scale_script`]); an export of loose files keeps them in their cells
 //! at their usual size.
 //!
+//! A settlement whose land is shaped gets a script that shapes it in the
+//! game ([`land_script`]); with the files used loose, it stands on the land
+//! as the game makes it.
+//!
 //! It also writes the mod's manifest, `<name>.dfmod.json`. The files are
 //! laid out as [`unity`] builds them into a `.dfmod`. The JSON follows the
 //! layout of Daggerfall Unity's `DFLocation` and `DFBlock` structures (see
 //! [`json`]).
 
 pub mod json;
+pub mod land_script;
 pub mod music_script;
 pub mod scale_script;
+pub mod settlements;
 pub mod sky_script;
 pub mod unity;
 
@@ -146,6 +152,8 @@ pub struct ModFiles {
     /// Files copied as they are: the dungeons' music.
     pub copied_files: Vec<CopiedFile>,
     pub dungeons: Vec<ExportedDungeon>,
+    /// The names of the settlements it adds or changes.
+    pub settlements: Vec<String>,
     pub cells: Vec<ExportedCell>,
 }
 
@@ -200,7 +208,7 @@ pub fn check_project(project: &Project, library: &mut Arena2Library) -> Vec<Dung
         .dungeons()
         .into_iter()
         .map(|dungeon| {
-            let others: Vec<(&str, MapPixel)> = project.placed_dungeons(Some(dungeon.id));
+            let others: Vec<(&str, MapPixel)> = project.placed_locations(Some(dungeon.id));
             let is_placed = dungeon.location.map_pixel.is_some();
             let mut problems = Vec::new();
             let mut notes = Vec::new();
@@ -448,18 +456,21 @@ fn foyer_doors(
     ))
 }
 
-/// The location ids an export gives the project's new dungeons (placed, and
-/// replacing none), by dungeon: picked from each one's map pixel in the
-/// project's order, skipping ids already taken, so a dungeon keeps its id
-/// whichever dungeons are exported with it. `taken` are Daggerfall's own.
+/// The location ids an export gives the project's new dungeons and
+/// settlements (placed, and replacing none), by item: picked from each one's
+/// map pixel in the project's order, dungeons first, skipping ids already
+/// taken, so each keeps its id whichever are exported with it. `taken` are
+/// Daggerfall's own.
 pub fn new_location_ids(project: &Project, taken: &HashSet<u16>) -> HashMap<ItemId, u16> {
     let mut used = taken.clone();
-    project
+    let mut ids: HashMap<ItemId, u16> = project
         .dungeons()
         .into_iter()
         .filter(|dungeon| dungeon.location.replaces.is_none())
         .filter_map(|dungeon| Some((dungeon.id, new_location_id(dungeon.location.map_pixel?, &mut used)?)))
-        .collect()
+        .collect();
+    ids.extend(settlements::new_settlement_ids(project, &mut used));
+    ids
 }
 
 /// What Daggerfall Unity picks the textures of the project dungeon `dungeon`
@@ -750,20 +761,33 @@ pub fn build_mod(
 ) -> Result<ModFiles, String> {
     let checks: Vec<DungeonCheck> =
         check_project(project, library).into_iter().filter(|check| selected.contains(&check.id)).collect();
+    let settlement_checks: Vec<settlements::SettlementCheck> =
+        settlements::check_settlements(project, library)
+            .into_iter()
+            .filter(|check| selected.contains(&check.id))
+            .collect();
     let blocked: Vec<String> = checks
         .iter()
-        .filter(|check| !check.is_ready())
-        .map(|check| match check.placed {
-            true => format!("{}: {}", check.name, check.problems.join("; ")),
-            false => format!("{}: it is not placed on the world map", check.name),
+        .map(|check| (check.is_ready(), check.placed, &check.name, &check.problems))
+        .chain(
+            settlement_checks
+                .iter()
+                .map(|check| (check.is_ready(), check.placed, &check.name, &check.problems)),
+        )
+        .filter(|(ready, ..)| !ready)
+        .map(|(_, placed, name, problems)| match placed {
+            true => format!("{name}: {}", problems.join("; ")),
+            false => format!("{name}: it is not placed on the world map"),
         })
         .collect();
     if !blocked.is_empty() {
-        return Err(format!("Some dungeons cannot be exported yet:\n{}", blocked.join("\n")));
+        return Err(format!("Some dungeons or settlements cannot be exported yet:\n{}", blocked.join("\n")));
     }
     let ready: Vec<&ProjectDungeon> = checks.iter().filter_map(|check| project.dungeon(check.id)).collect();
-    if ready.is_empty() {
-        return Err("No dungeon is chosen for export".to_string());
+    let ready_settlements: Vec<&crate::project::ProjectSettlement> =
+        settlement_checks.iter().filter_map(|check| project.settlement(check.id)).collect();
+    if ready.is_empty() && ready_settlements.is_empty() {
+        return Err("No dungeon or settlement is chosen for export".to_string());
     }
 
     let world = library.world_map().ok_or("MAPS.BSA was not found, so the world map cannot be read")?;
@@ -825,8 +849,9 @@ pub fn build_mod(
     let mut extras = ModExtras::default();
     // The user's models the cells use go into the mod, for its build to make prefabs of.
     if for_dfmod {
-        let used: std::collections::BTreeSet<u32> =
+        let mut used: std::collections::BTreeSet<u32> =
             ready.iter().flat_map(|dungeon| custom_models_used(project, dungeon)).collect();
+        used.extend(custom_models_in_cells(project, &ready_settlements));
         extras.add_custom_models(used, library)?;
     }
     for dungeon in &ready {
@@ -955,12 +980,39 @@ pub fn build_mod(
             scaled_objects: scaled_count,
         });
     }
+    // The settlements: a location file each, and their shaped land for the script.
+    let mut exported_settlements = Vec::new();
+    let locations = library.locations();
+    for settlement in &ready_settlements {
+        let location_id = new_ids.get(&settlement.id).copied().unwrap_or(0);
+        files.push(settlements::settlement_file(settlement, location_id, library)?);
+        let pixel = crate::settlement::location_of(settlement, Some(&world), &locations).map_pixel;
+        extras.add_land(settlement.name.trim(), pixel, &crate::settlement::land_of(settlement, library));
+        exported_settlements.push(settlement.name.trim().to_string());
+    }
+    // The project's own outdoor cells they are built with: a block file each.
+    let own_cells: Vec<String> = ready_settlements
+        .iter()
+        .flat_map(|settlement| &settlement.cells)
+        .filter(|cell| cell.cell.is_some())
+        .map(|cell| cell.block_name.clone())
+        .collect();
+    files.extend(outdoor_cell_files(&own_cells, library)?);
+
     files.extend(extras.scripts(&file_name));
     files.sort_by(|first, second| first.path.cmp(&second.path));
     let copied_files = extras.copied_files;
     files.push(manifest_file(&title, &file_name, details, &files, &copied_files));
 
-    Ok(ModFiles { title, file_name, files, copied_files, dungeons: exported, cells })
+    Ok(ModFiles {
+        title,
+        file_name,
+        files,
+        copied_files,
+        dungeons: exported,
+        settlements: exported_settlements,
+        cells,
+    })
 }
 
 /// What a mod carries that only a `.dfmod` can, besides its world data: the
@@ -974,6 +1026,7 @@ pub(crate) struct ModExtras {
     skies: Vec<sky_script::DungeonSky>,
     scaled_dungeons: Vec<scale_script::ScaledDungeon>,
     scaled: Vec<scale_script::ScaledObject>,
+    lands: Vec<land_script::SettlementLand>,
 }
 
 /// A cell of a dungeon, with the scaled objects left out of it for a mod's
@@ -989,7 +1042,7 @@ pub(crate) struct ScaledCell<'objects> {
 impl ModExtras {
     /// Whether there is nothing that needs a `.dfmod`.
     pub(crate) fn is_empty(&self) -> bool {
-        self.copied_files.is_empty() && self.scaled.is_empty()
+        self.copied_files.is_empty() && self.scaled.is_empty() && self.lands.is_empty()
     }
 
     /// Adds the files of the user's models `model_ids`.
@@ -1094,9 +1147,27 @@ impl ModExtras {
         count
     }
 
+    /// Adds the land of the settlement `name` at `map_pixel`, shaped as `shape`
+    /// (nothing if it is flat).
+    pub(crate) fn add_land(&mut self, name: &str, map_pixel: MapPixel, shape: &crate::land::LandShape) {
+        if !shape.is_flat() {
+            self.lands.push(land_script::SettlementLand {
+                name: name.to_string(),
+                map_pixel,
+                corners: shape.script_text(),
+            });
+        }
+    }
+
     /// The scripts of the mod `file_name` for what was added.
     pub(crate) fn scripts(&self, file_name: &str) -> Vec<ExportedFile> {
         let mut scripts = Vec::new();
+        if !self.lands.is_empty() {
+            scripts.push(ExportedFile {
+                path: format!("{file_name}Land.cs.txt"),
+                contents: land_script::land_script(file_name, &self.lands),
+            });
+        }
         if !self.music.is_empty() {
             scripts.push(ExportedFile {
                 path: format!("{file_name}DungeonMusic.cs.txt"),
@@ -1268,6 +1339,48 @@ fn new_block_name(room: &ProjectRoom, library: &Arena2Library, taken: &mut HashS
         }
         number = (number + 1) % NEW_BLOCK_NUMBERS;
     }
+}
+
+/// The block files of the project outdoor cells `block_names` (each once),
+/// as `library` has them registered (see
+/// [`crate::outdoor_cell::register_project_cells`]): `WorldData/<name>.json`.
+pub(crate) fn outdoor_cell_files(
+    block_names: &[String],
+    library: &Arena2Library,
+) -> Result<Vec<ExportedFile>, String> {
+    let mut files: Vec<ExportedFile> = Vec::new();
+    for name in block_names {
+        let path = format!("{WORLD_DATA_FOLDER}/{name}.json");
+        if files.iter().any(|file| file.path == path) {
+            continue;
+        }
+        let data = library.project_rmb_block(name).ok_or_else(|| format!("{name} is not in the project"))?;
+        let block = json::RmbBlockFile::of(name, outdoor_block_position(name), data)?;
+        files.push(ExportedFile { path, contents: to_json(&block) });
+    }
+    Ok(files)
+}
+
+/// Position given to the new block made from the project outdoor cell
+/// called `block_name`: made from the number in its name (its id, as
+/// [`block_position`] makes a dungeon cell's from its id), so no two share one.
+fn outdoor_block_position(block_name: &str) -> i64 {
+    let digits: String = block_name.chars().filter(char::is_ascii_digit).collect();
+    block_position(digits.parse::<ItemId>().unwrap_or(0))
+}
+
+/// The models of the user's own that the project outdoor cells of `settlements` hold.
+fn custom_models_in_cells(
+    project: &Project,
+    settlements: &[&crate::project::ProjectSettlement],
+) -> std::collections::BTreeSet<u32> {
+    settlements
+        .iter()
+        .flat_map(|settlement| &settlement.cells)
+        .filter_map(|cell| project.outdoor_cell(cell.cell?))
+        .flat_map(|cell| cell.data.model_ids())
+        .filter(|&model_id| crate::custom_models::is_custom_model(model_id))
+        .collect()
 }
 
 /// Position given to the new block made from the project cell `room_id`.

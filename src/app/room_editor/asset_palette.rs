@@ -191,6 +191,7 @@ enum PaletteTab {
     Prefabs,
     DungeonModels,
     ExteriorModels,
+    InteriorModels,
     AllModels,
     Flats,
     AllFlats,
@@ -200,11 +201,12 @@ enum PaletteTab {
 }
 
 impl PaletteTab {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Favorites,
         Self::Prefabs,
         Self::DungeonModels,
         Self::ExteriorModels,
+        Self::InteriorModels,
         Self::AllModels,
         Self::Flats,
         Self::AllFlats,
@@ -219,6 +221,7 @@ impl PaletteTab {
             Self::Prefabs => "▣ Prefabs",
             Self::DungeonModels => "Dungeon Models",
             Self::ExteriorModels => "Exterior Models",
+            Self::InteriorModels => "Interior Models",
             Self::AllModels => "All Models",
             Self::Flats => "Flats",
             Self::AllFlats => "All Flats",
@@ -238,6 +241,10 @@ impl PaletteTab {
             Self::DungeonModels => "Models used in Daggerfall's dungeon cells, most common first",
             Self::ExteriorModels => {
                 "Models Daggerfall uses outdoors: buildings, walls, scenery and dungeon entrances, most common first"
+            }
+            Self::InteriorModels => {
+                "Models Daggerfall uses inside buildings: rooms, walls, stairs, furniture and the inside doors \
+                 (models 9000 to 9004, which open and close), most common first"
             }
             Self::AllModels => "Every model in ARCH3D.BSA",
             Self::Flats => "Billboard sprites used in dungeon cells: torches, furniture, people, treasure",
@@ -346,6 +353,16 @@ impl AssetPalette {
     /// Shows the Custom Models tab, for example once a model was imported.
     pub fn show_custom_models(&mut self) {
         self.tab = PaletteTab::CustomModels;
+    }
+
+    /// Shows the Exterior Models tab, for an outdoor cell.
+    pub fn show_exterior_models(&mut self) {
+        self.tab = PaletteTab::ExteriorModels;
+    }
+
+    /// Shows the Interior Models tab, for a building's inside.
+    pub fn show_interior_models(&mut self) {
+        self.tab = PaletteTab::InteriorModels;
     }
 
     /// Shows the Prefabs tab, for example once a prefab was made.
@@ -629,6 +646,18 @@ impl AssetPalette {
                 .map(|model| {
                     let usage = format!(
                         "Used outdoors in {} blocks, {} placements in total",
+                        model.room_count, model.placement_count
+                    );
+                    entry(PlaceableAsset::Model { model_id: model.model_id }, usage)
+                })
+                .collect(),
+            PaletteTab::InteriorModels => catalog
+                .interior_models
+                .iter()
+                .filter(|model| model_matches(model.model_id))
+                .map(|model| {
+                    let usage = format!(
+                        "Used inside buildings of {} blocks, {} placements in total",
                         model.room_count, model.placement_count
                     );
                     entry(PlaceableAsset::Model { model_id: model.model_id }, usage)

@@ -598,6 +598,23 @@ pub fn door_boxes(mesh: &ModelMesh, kind: DoorKind) -> Vec<(Vec3, Vec3)> {
         .collect()
 }
 
+/// Which way, level, the faces of the door of kind `kind` in `mesh` whose box
+/// (see [`door_boxes`]) is `minimum` to `maximum` look: out of the building,
+/// for a door on its outside; into the room, for an exit inside (Daggerfall's
+/// insides stand each exit facing the door outside it). `None` if they look
+/// both ways, or there are none.
+pub fn door_facing(mesh: &ModelMesh, kind: DoorKind, minimum: Vec3, maximum: Vec3) -> Option<Vec3> {
+    let sum: Vec3 = mesh
+        .submeshes
+        .iter()
+        .filter(|submesh| DoorKind::from_texture(submesh.texture) == Some(kind))
+        .flat_map(|submesh| &submesh.vertices)
+        .filter(|vertex| vertex.position.cmpge(minimum).all() && vertex.position.cmple(maximum).all())
+        .map(|vertex| vertex.normal)
+        .sum();
+    Vec3::new(sum.x, 0.0, sum.z).try_normalize()
+}
+
 /// An exit inside a building: faces of one of its models drawn with
 /// building door textures, which take the player back outdoors, out of the
 /// building's door nearest to them (the static doors of Daggerfall Unity's
@@ -759,8 +776,8 @@ pub fn dungeon_textured_entrances(
 }
 
 /// Records of archive 199 Daggerfall Unity lands players by inside: rest and enter markers.
-const REST_MARKER_RECORD: u8 = 4;
-const ENTER_MARKER_RECORD: u8 = 8;
+pub const REST_MARKER_RECORD: u8 = 4;
+pub const ENTER_MARKER_RECORD: u8 = 8;
 
 /// Where the enter and rest markers of `interior` are, in the inside's space.
 pub fn landing_markers(interior: &RmbInterior) -> Vec<Vec3> {
@@ -833,9 +850,9 @@ pub fn is_left_out_of_interior(block_name: &str, record: usize, model_id: u32) -
 }
 
 /// The first of the five models of the doors inside buildings.
-const INTERIOR_DOOR_MODEL_BASE: u32 = 9000;
+pub const INTERIOR_DOOR_MODEL_BASE: u32 = 9000;
 /// The five models of the doors inside buildings.
-const INTERIOR_DOOR_MODELS: Range<u32> = INTERIOR_DOOR_MODEL_BASE..INTERIOR_DOOR_MODEL_BASE + 5;
+pub const INTERIOR_DOOR_MODELS: Range<u32> = INTERIOR_DOOR_MODEL_BASE..INTERIOR_DOOR_MODEL_BASE + 5;
 
 /// What a marker inside a building is for, by its record in archive 199.
 pub fn interior_marker_name(record: u8) -> &'static str {
@@ -923,6 +940,13 @@ pub fn interior_layout(block: &RmbBlock, record: usize, library: &mut Arena2Libr
     }
     let scene = lay_out_interior(&block.name, record, &building.interior, true, library);
     InteriorLayout { scene, raised: true, props }
+}
+
+/// `interior` laid out exactly as Daggerfall Unity lays it out, with nothing
+/// left out or raised, for editing (see [`crate::building_inside`]): its
+/// models, then its inside doors, flats and people, in their lists' order.
+pub fn stored_interior_scene(interior: &RmbInterior, library: &mut Arena2Library) -> Scene {
+    lay_out_interior("", 0, interior, false, library)
 }
 
 /// Lays out `interior` (see [`interior_layout`]), with its rooms and doors
@@ -1091,6 +1115,7 @@ mod tests {
                 ..LocationExterior::default()
             },
             has_dungeon: false,
+            stored: crate::arena2::StoredPlace::default(),
             discovered: true,
         };
         let buildings = settlement_buildings(&location, &[Some(&first), None, Some(&second)]);

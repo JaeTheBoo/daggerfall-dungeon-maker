@@ -1,10 +1,23 @@
-//! Shows a settlement or an outdoor cell from Daggerfall, read-only: a
-//! location's RMB blocks on their grid (or one block alone), standing on their
-//! ground, with the ground tiles, trees and building textures of the
-//! location's climate, in summer or winter, as Daggerfall Unity draws them.
+//! Shows a settlement or an outdoor cell: a location's RMB blocks on their
+//! grid (or one block alone), standing on their ground, with the ground
+//! tiles, trees and building textures of the location's climate, in summer or
+//! winter, as Daggerfall Unity draws them. Daggerfall's own are read-only, as
+//! its dungeons are: trying to change one changes nothing and tells the
+//! application (see [`ExteriorView::take_blocked_edit`]), which offers to copy
+//! it into the project (as **Make an editable copy** does). A settlement of the
+//! project is drawn as the location the game would make of it (see
+//! [`crate::settlement`]); its name, type, size, port, travel map setting,
+//! place on the world map and dungeon are changed in its properties, and its
+//! squares in the view, as a dungeon's cells are in the dungeon view: outdoor
+//! cells dragged from the project panel are dropped onto them, a cell dragged
+//! from its square goes to another (swapping places with the cell there),
+//! and Delete or a square's right-click menu empties one. Each change goes
+//! back to the application as [`ExteriorOpen::EditSettlement`].
 //!
 //! Hovering a cell highlights it and its outline; double-clicking one opens it
-//! on its own. Buildings that can be entered show a green box round each
+//! in a window of its own ([`ExteriorOpen::EditCell`]), where a project cell is
+//! edited and one of Daggerfall's is shown read-only, as a dungeon's cells
+//! are. Buildings that can be entered show a green box round each
 //! entrance; double-clicking one opens its inside in a window of its own.
 //! Clicking an object selects it: the properties panel then tells what it is
 //! (a building's name, quality and faction in the settlement, a person's
@@ -13,24 +26,32 @@
 //! dungeon under it) and lists its cells; for an outdoor cell, it lists its
 //! buildings and every settlement that uses it. Another climate or the
 //! season can be chosen there, to see how the cell looks elsewhere, or with snow.
+//!
+//! An outdoor cell is edited in the view (see [`cell_editor`]); one of
+//! Daggerfall's own is shown there read-only.
 
 use std::collections::HashMap;
 
 use eframe::{egui, egui_wgpu};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
 use super::interior_view::{
     building_key_label, faction_groups_row, faction_label, object_rows, shop_stock_row, BuildingPlace,
     InteriorKey, ObjectPlace,
 };
+mod cell_editor;
+
+use super::project_panel::{DragPayload, OpenedItem};
 use super::room_browser::show_room_name_field;
 use super::viewport_tools::{
     aspect_ratio, handle_camera_input, paint_scene, size_in_pixels, EditorResources, ViewportProjection,
 };
+use super::world_map::{MapChoice, MapPickRequest, PlacedKind, WorldMapPicker};
 use crate::arena2::{
-    building_type_name, rmb_block_kind, ruler_title_name, Arena2Library, Climate, DoorKind, GameReferences,
-    LocationBuilding, LocationDefinition, RmbBlock, Season, TextureKey, AUTOMAP_SIDE,
-    INDIVIDUAL_FACTION_KIND, PROVINCE_FACTION_KIND, RMB_BLOCK_SIDE,
+    building_type_name, rmb_block_kind, ruler_title_name, Arena2Library, Climate, DoorKind,
+    DungeonDefinition, GameReferences, LocationBuilding, LocationDefinition, LocationType, MapPixel,
+    RmbBlock, Season, TextureKey, WorldMap, AUTOMAP_SIDE, INDIVIDUAL_FACTION_KIND, PROVINCE_FACTION_KIND,
+    RMB_BLOCK_SIDE,
 };
 use crate::buildings::{
     building_access, door_boxes, dungeon_textured_entrances, people_leave_when_closed, settlement_buildings,
@@ -38,9 +59,11 @@ use crate::buildings::{
 };
 use crate::camera::OrbitCamera;
 use crate::custom_names::CustomNames;
-use crate::exterior::ClimateTextures;
+use crate::exterior::{ClimateTextures, GROUND_NAME};
+use crate::land::{Brush, LandArea, LandGrid, LandShape, LandTool, CELL_TILES};
 use crate::people::{building_key, outdoor_gender, person_details, PersonDetails, PersonPlace};
 use crate::picking::{intersect_horizontal_plane, pick_object, PickOptions};
+use crate::project::{DungeonReference, ItemId, ProjectSettlement, SettlementCell, MAX_SETTLEMENT_SIDE};
 use crate::render::{EntranceBox, EntranceKind, FrameRequest, RoomOutline, ViewSettings, ViewportTarget};
 use crate::scene::{
     box_corners, Scene, SceneObject, SceneObjectKind, MARKER_TEXTURE_ARCHIVE, START_MARKER_RECORD,
@@ -62,6 +85,11 @@ pub enum ExteriorSubject {
     Settlement(usize),
     /// An outdoor cell on its own, by RMB block name.
     Cell(String),
+    /// A settlement of the project, by id: drawn as the game would draw it,
+    /// and editable.
+    Project(ItemId),
+    /// An outdoor cell of the project, by id: editable.
+    ProjectCell(ItemId),
 }
 
 /// Something the user asked to open from the view or its properties panel.
@@ -69,6 +97,9 @@ pub enum ExteriorSubject {
 pub enum ExteriorOpen {
     /// Open the outdoor cell with this RMB block name.
     Cell(String),
+    /// Edit the cell of this square of the settlement shown in a window of
+    /// its own (read-only for one of Daggerfall's cells).
+    EditCell(usize),
     /// Open the location at this index in the library's location list.
     Settlement(usize),
     /// Open the dungeon at this index in the library's dungeon list.
@@ -77,6 +108,325 @@ pub enum ExteriorOpen {
     DungeonUnder(usize),
     /// Show the inside of a building in a window of its own, in `climate`.
     Interior { key: InteriorKey, place: Option<BuildingPlace>, climate: Climate },
+    /// Open Daggerfall's dungeon so named (the one under a project settlement).
+    DaggerfallDungeon(DungeonReference),
+    /// Make the project settlement shown this one.
+    EditSettlement(Box<ProjectSettlement>),
+    /// Add an editable copy of the Daggerfall settlement or cell shown to the
+    /// project (for a cell shown in a settlement's window, for that settlement).
+    CopyToProject,
+}
+
+/// What the world map window needs to place a project settlement.
+pub struct SettlementMapRequest<'request> {
+    pub world: &'request WorldMap,
+    /// The project's other placed dungeons and settlements, which it cannot share a spot with.
+    pub others: &'request [(&'request str, MapPixel)],
+    pub daggerfall_dungeons: &'request [DungeonDefinition],
+    pub daggerfall_locations: &'request [LocationDefinition],
+}
+
+/// A project settlement shown in the view, with what editing it needs.
+struct ProjectSettlementEdit {
+    /// The settlement as it is in the project.
+    settlement: ProjectSettlement,
+    /// The location the game would make of it (see [`crate::settlement::location_of`]).
+    location: LocationDefinition,
+    /// Its name as typed, kept until the field loses focus.
+    name_draft: String,
+    map_picker: WorldMapPicker,
+    /// Shaping its land.
+    land: LandEdit,
+}
+
+/// Shaping the land of a project settlement, or of a project outdoor cell
+/// (see [`crate::land`]).
+pub(super) struct LandEdit {
+    /// Whether dragging in the view with the left button shapes the land,
+    /// rather than moving cells or parts (the Land tool).
+    pub(super) shaping: bool,
+    brush: Brush,
+    /// The height [`LandTool::SetHeight`] brings the land to.
+    set_height: f32,
+    /// Its own shape, as kept: for a settlement, laid on its cells' land.
+    pub(super) shape: LandShape,
+    /// The land a settlement's cells bring with them, under its own shape
+    /// (see [`crate::land::cells_land`]); flat for a cell.
+    base: LandShape,
+    /// The land of the settlement's map pixel (or of the cell), as shaped so far.
+    pub(super) grid: LandGrid,
+    /// The land as it was when the stroke going on began, if one is: the
+    /// brush follows it rather than the land it raises.
+    stroke: Option<LandGrid>,
+    /// Where the brush is: on the land under the pointer.
+    brush_point: Option<Vec3>,
+    /// The shapes before each change, to undo it, and the changes undone.
+    undo: Vec<LandShape>,
+    redo: Vec<LandShape>,
+    /// Whether the land's model must be made again, after a change.
+    remake: bool,
+}
+
+impl LandEdit {
+    /// Shaping the land of `area`: `shape` laid on `base`.
+    pub(super) fn new(area: LandArea, base: LandShape, shape: LandShape) -> Self {
+        Self {
+            shaping: false,
+            brush: Brush { tool: LandTool::Raise, radius: 20.0, strength: 0.5, target: 0.0 },
+            set_height: 0.0,
+            grid: LandGrid::on(area, &base, &shape),
+            shape,
+            base,
+            stroke: None,
+            brush_point: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            remake: false,
+        }
+    }
+
+    /// Keeps the shape as it is, before a change, to undo it.
+    fn remember(&mut self) {
+        self.undo.push(self.shape.clone());
+        if self.undo.len() > LAND_UNDO_STEPS {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Keeps the land as shaped in the grid as the shape. Returns whether
+    /// it changed; if not, the undo step kept for the change goes.
+    fn store(&mut self) -> bool {
+        let mut shape = self.shape.clone();
+        self.grid.store_in(&mut shape, &self.base);
+        if shape == self.shape {
+            self.undo.pop();
+            return false;
+        }
+        self.shape = shape;
+        true
+    }
+
+    /// Changes the land with `change` (which says whether it changed
+    /// anything), as one undo step. Returns whether it changed.
+    fn change(&mut self, change: impl FnOnce(&mut LandGrid) -> bool) -> bool {
+        self.remember();
+        if !change(&mut self.grid) {
+            self.undo.pop();
+            return false;
+        }
+        self.remake = true;
+        self.store()
+    }
+
+    /// Takes away the whole shape, as one undo step (a settlement's cells'
+    /// land stays). Returns whether it changed.
+    fn clear(&mut self) -> bool {
+        if self.shape.is_flat() {
+            return false;
+        }
+        self.remember();
+        self.shape = LandShape::default();
+        self.grid = LandGrid::on(self.grid.area(), &self.base, &self.shape);
+        self.remake = true;
+        true
+    }
+
+    /// Puts back the land as it was before the last change (or, with
+    /// `redo`, as it was before the last undo). Returns whether it changed.
+    fn undo(&mut self, redo: bool) -> bool {
+        let (from, to) = match redo {
+            false => (&mut self.undo, &mut self.redo),
+            true => (&mut self.redo, &mut self.undo),
+        };
+        let Some(shape) = from.pop() else { return false };
+        to.push(std::mem::replace(&mut self.shape, shape));
+        self.grid = LandGrid::on(self.grid.area(), &self.base, &self.shape);
+        self.remake = true;
+        true
+    }
+
+    /// Takes over the tool, brush and what can be undone from `old`, the
+    /// editing of the same land this replaces.
+    fn keep_from(&mut self, old: &mut LandEdit) {
+        (self.shaping, self.brush, self.set_height) = (old.shaping, old.brush, old.set_height);
+        self.undo = std::mem::take(&mut old.undo);
+        self.redo = std::mem::take(&mut old.redo);
+    }
+}
+
+/// A button of the land's tools that was clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LandButton {
+    Undo,
+    Redo,
+    /// Puts the land under a settlement's cells back at its floor.
+    LevelTown,
+    /// Takes away the whole shape.
+    Clear,
+}
+
+/// How many changes to a settlement's land can be undone.
+const LAND_UNDO_STEPS: usize = 40;
+/// The brush's smallest and largest reach, in world units (metres in the game).
+const BRUSH_REACH: std::ops::RangeInclusive<f32> = 3.0..=150.0;
+/// Colour of the brush's ring on the land.
+const BRUSH_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 210, 90);
+
+/// Where `settlement`'s map pixel is round it (see [`LandArea::of`]).
+fn land_area(settlement: &ProjectSettlement) -> LandArea {
+    let first = settlement.cells.first().map_or("", |cell| cell.block_name.as_str());
+    LandArea::of(settlement.width, settlement.height, first)
+}
+
+/// Makes (again) the model of the land `grid` of a settlement, known as
+/// `key`, with the ground tiles of its cells (`blocks`) in `climate` and
+/// `season`. Returns its id.
+fn land_model(
+    key: &str,
+    blocks: &[ExteriorBlock],
+    grid: &LandGrid,
+    climate: Climate,
+    season: Season,
+    library: &mut Arena2Library,
+) -> u32 {
+    let archive = climate.ground_archive_in(season);
+    let tile_at = |column: i32, row: i32| {
+        if column < 0 || row < 0 {
+            return None;
+        }
+        let (cell_column, cell_row) = ((column / CELL_TILES) as usize, (row / CELL_TILES) as usize);
+        let cell = blocks.iter().find(|cell| cell.column == cell_column && cell.row == cell_row)?;
+        let (tile_column, tile_row) = ((column % CELL_TILES) as usize, (row % CELL_TILES) as usize);
+        crate::exterior::block_tile(cell.block.as_ref()?, tile_column, tile_row)
+    };
+    library.replace_generated_model(key, |library, id| {
+        crate::exterior::land_mesh(id, grid, tile_at, archive, library)
+    })
+}
+
+/// The land's tools: the brush's tool, size and strength (while shaping),
+/// the buttons that undo and flatten, and what the land is like, for a
+/// settlement (`town`) or an outdoor cell. Returns the button pressed, if any.
+pub(super) fn land_tools(ui: &mut egui::Ui, land: &mut LandEdit, town: bool) -> Option<LandButton> {
+    let floor = if town { "the town's floor" } else { "the cell's floor" };
+    if land.shaping {
+        ui.horizontal_wrapped(|ui| {
+            for tool in LandTool::ALL {
+                ui.selectable_value(&mut land.brush.tool, tool, tool.name())
+                    .on_hover_text(tool.explanation());
+            }
+        });
+        egui::Grid::new(("land_brush_grid", town)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+            ui.label("Size").on_hover_text("How far the brush reaches from its middle ([ and ] change it)");
+            ui.add(
+                egui::Slider::new(&mut land.brush.radius, BRUSH_REACH)
+                    .logarithmic(true)
+                    .max_decimals(0)
+                    .suffix(" m"),
+            );
+            ui.end_row();
+            ui.label("Strength").on_hover_text("How fast the brush works");
+            let mut percent = (land.brush.strength * 100.0).round();
+            if ui.add(egui::Slider::new(&mut percent, 5.0..=100.0).max_decimals(0).suffix(" %")).changed() {
+                land.brush.strength = percent / 100.0;
+            }
+            ui.end_row();
+            if land.brush.tool == LandTool::SetHeight {
+                ui.label("Height").on_hover_text(format!(
+                    "The height Set height brings the land to, in metres above {floor}"
+                ));
+                ui.add(
+                    egui::DragValue::new(&mut land.set_height)
+                        .speed(0.1)
+                        .range(-crate::land::MAX_LAND_HEIGHT..=crate::land::MAX_LAND_HEIGHT)
+                        .max_decimals(2)
+                        .suffix(" m"),
+                );
+                ui.end_row();
+            }
+        });
+    }
+    let mut pressed = None;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!land.undo.is_empty(), egui::Button::new("Undo"))
+            .on_hover_text("Puts back the land as it was before the last change")
+            .clicked()
+        {
+            pressed = Some(LandButton::Undo);
+        }
+        if ui
+            .add_enabled(!land.redo.is_empty(), egui::Button::new("Redo"))
+            .on_hover_text("Makes the change undone again")
+            .clicked()
+        {
+            pressed = Some(LandButton::Redo);
+        }
+    });
+    let cells_shaped = !land.base.is_flat();
+    ui.horizontal(|ui| {
+        if town && ui
+            .button("Level the town")
+            .on_hover_text(
+                "Puts the land under the town's cells back at the town's floor, where the game makes it flat",
+            )
+            .clicked()
+        {
+            pressed = Some(LandButton::LevelTown);
+        }
+        let (label, hover) = match cells_shaped {
+            true => (
+                "Take away the town's shaping",
+                "Takes away every change made to the land here; its cells' own land stays",
+            ),
+            false => ("Flatten everything", "Takes away every change to the land"),
+        };
+        if ui.add_enabled(!land.shape.is_flat(), egui::Button::new(label)).on_hover_text(hover).clicked() {
+            pressed = Some(LandButton::Clear);
+        }
+    });
+    let summary = match (land.grid.is_flat(), town) {
+        (true, true) => "The land is as the game makes it: flat under the town.".to_string(),
+        (true, false) => "The land under the cell is flat.".to_string(),
+        (false, _) => {
+            let (low, high) = land.grid.height_range();
+            format!("Shaped from {low:+.1} m to {high:+.1} m, from {floor}.")
+        }
+    };
+    ui.label(summary);
+    if cells_shaped {
+        ui.label(
+            "Some of its cells have land of their own, shown here: shaping here is laid on top of theirs.",
+        );
+    }
+    let note = match town {
+        true => {
+            "The land of the town's whole map pixel is shown; its edge stays as the game makes it, to meet the \
+             land next to it. Where two cells with land of their own meet, the land is the average of theirs. \
+             Buildings, models and trees keep their heights: land raised under one buries it, land lowered \
+             leaves it in the air. Round the town the game's own hills lie under the shape. The game shapes \
+             the land only with the mod built as a .dfmod (tests do too)."
+        }
+        false => {
+            "Wherever the cell is used in one of your settlements, the land under it is raised and lowered so; \
+             where it meets another cell with land of its own, the land is the average of theirs. Buildings, \
+             models and trees keep their heights: land raised under one buries it, land lowered leaves it in \
+             the air (things placed from the palette are put on the land). The game shapes the land only with \
+             the mod built as a .dfmod (tests do too)."
+        }
+    };
+    ui.label(egui::RichText::new(note).weak().small());
+    pressed
+}
+
+/// A settlement's cell being dragged to another square.
+#[derive(Debug, Clone, Copy)]
+struct SquareDrag {
+    /// The square it was picked up from.
+    from: usize,
+    /// The square under the pointer, where it would go.
+    to: Option<usize>,
 }
 
 /// What the properties panel needs besides the view itself.
@@ -93,6 +443,10 @@ pub struct ExteriorDetails<'details> {
     pub cell_dungeons: &'details [(usize, &'details str)],
     /// Factions and other game data objects refer to by number.
     pub references: &'details GameReferences,
+    /// The world map, if `MAPS.BSA` could be read: a project settlement is placed on it.
+    pub world: Option<&'details WorldMap>,
+    /// For a project outdoor cell: the names of the project's settlements using it.
+    pub project_cell_users: &'details [&'details str],
 }
 
 /// The settlement shown, for naming its buildings.
@@ -267,6 +621,32 @@ fn ruler_row(ui: &mut egui::Ui, region_index: usize, references: &GameReferences
 const CITY_GATE_OPEN_MODEL_ID: u32 = 446;
 const CITY_GATE_SHUT_MODEL_ID: u32 = 447;
 
+/// The square of `blocks` whose ground is under `pointer`, seen with
+/// `camera`: on `land`, if the settlement has land of its own, else on the
+/// flat ground.
+fn square_at(
+    camera: &OrbitCamera,
+    blocks: &[ExteriorBlock],
+    land: Option<&LandGrid>,
+    projection: &ViewportProjection,
+    pointer: egui::Pos2,
+) -> Option<usize> {
+    let ray = camera.ray_through(projection.screen_to_ndc(pointer), aspect_ratio(projection.rect));
+    let point = match land {
+        Some(land) => land.ray_hit(&ray)?,
+        None => ray.point_at(intersect_horizontal_plane(&ray, 0.0)?),
+    };
+    square_of_point(blocks, point)
+}
+
+/// The square of `blocks` over or under `point`.
+fn square_of_point(blocks: &[ExteriorBlock], point: Vec3) -> Option<usize> {
+    blocks.iter().position(|cell| {
+        let local = point - cell.origin;
+        (0.0..RMB_BLOCK_SIDE).contains(&local.x) && (0.0..RMB_BLOCK_SIDE).contains(&local.z)
+    })
+}
+
 /// Whether `model_id` is a settlement's gate, open or shut.
 fn is_city_gate(model_id: u32) -> bool {
     model_id == CITY_GATE_OPEN_MODEL_ID || model_id == CITY_GATE_SHUT_MODEL_ID
@@ -344,6 +724,25 @@ pub struct ExteriorView {
     show_dungeon_entrances: bool,
     /// Set to point the camera at the selection when the view is next drawn.
     frame_selected: bool,
+    /// For a project settlement: what it is, and what editing it needs.
+    project: Option<Box<ProjectSettlementEdit>>,
+    /// For an outdoor cell on its own: what it is, and what editing it needs
+    /// (one of Daggerfall's own is shown in the editor read-only).
+    cell_edit: Option<Box<cell_editor::CellEdit>>,
+    /// Set when the user tried to change something of Daggerfall's (see [`Self::take_blocked_edit`]).
+    edit_blocked: bool,
+    /// For a settlement: the square an outdoor cell dragged from the project panel would be dropped on.
+    drop_square: Option<usize>,
+    /// The square whose right-click menu is open.
+    menu_square: Option<usize>,
+    /// A cell being dragged to another square of the settlement.
+    square_drag: Option<SquareDrag>,
+    /// For a cell in a window of its own: the settlement it was opened from.
+    shown_in: Option<String>,
+    /// For a project settlement: the land it is drawn on, as an index into the scene.
+    land_object: Option<usize>,
+    /// The land's model, once remade, whose old copy the renderer must drop.
+    forget_land_model: Option<u32>,
 }
 
 impl ExteriorView {
@@ -375,9 +774,128 @@ impl ExteriorView {
         )
     }
 
-    /// Loads the outdoor cell `block_name` on its own, drawn in the default climate.
+    /// Loads the project settlement `settlement`, drawn as `location`, the
+    /// location the game would make of it (see [`crate::settlement::location_of`]),
+    /// in `climate`.
+    pub fn project_settlement(
+        settlement: &ProjectSettlement,
+        location: LocationDefinition,
+        climate: Climate,
+        namer: &BuildingNamer<'_>,
+        library: &mut Arena2Library,
+    ) -> (Self, Vec<String>) {
+        let place = Settlement {
+            // It is not in the library's list.
+            index: usize::MAX,
+            name: location.name.clone(),
+            region_index: location.region_index,
+            index_in_region: location.index_in_region,
+            region_name: location.region_name,
+        };
+        let (mut view, problems) = Self::load(
+            ExteriorSubject::Project(settlement.id),
+            settlement.name.clone(),
+            &location.exterior.block_names,
+            location.exterior.width,
+            climate,
+            Some((place, &location, namer)),
+            library,
+        );
+        view.project = Some(Box::new(ProjectSettlementEdit {
+            settlement: settlement.clone(),
+            location,
+            name_draft: settlement.name.clone(),
+            map_picker: WorldMapPicker::default(),
+            land: LandEdit::new(
+                land_area(settlement),
+                crate::settlement::cells_land_of(settlement, library),
+                settlement.land.clone(),
+            ),
+        }));
+        view.add_land(library);
+        (view, problems)
+    }
+
+    /// The shaping of the land of the project settlement or project outdoor cell shown, if one is.
+    fn land(&self) -> Option<&LandEdit> {
+        match &self.project {
+            Some(project) => Some(&project.land),
+            None => self.cell_edit.as_ref().and_then(|edit| edit.land.as_ref()),
+        }
+    }
+
+    fn land_mut(&mut self) -> Option<&mut LandEdit> {
+        match &mut self.project {
+            Some(project) => Some(&mut project.land),
+            None => self.cell_edit.as_mut().and_then(|edit| edit.land.as_mut()),
+        }
+    }
+
+    /// The land shown, if it is the project's to shape.
+    fn land_grid(&self) -> Option<&LandGrid> {
+        self.land().map(|land| &land.grid)
+    }
+
+    /// Whether dragging in the view shapes the land (the Land tool is on).
+    fn is_shaping_land(&self) -> bool {
+        self.land().is_some_and(|land| land.shaping)
+    }
+
+    /// After the land's shape changed: a settlement with its new land, for
+    /// the application to keep; a cell keeps it itself (the application
+    /// copies the cell every frame).
+    fn land_changed(&mut self) -> Option<ExteriorOpen> {
+        if let Some(project) = self.project.as_mut() {
+            project.settlement.land = project.land.shape.clone();
+            return Some(ExteriorOpen::EditSettlement(Box::new(project.settlement.clone())));
+        }
+        if let Some(edit) = self.cell_edit.as_mut() {
+            if let Some(land) = &edit.land {
+                edit.cell.land = land.shape.clone();
+            }
+        }
+        None
+    }
+
+    /// What the land's model is known by, for the settlement or cell shown.
+    fn land_key(&self) -> Option<String> {
+        match self.subject {
+            ExteriorSubject::Project(id) => Some(format!("land {id}")),
+            ExteriorSubject::ProjectCell(id) => Some(format!("cell land {id}")),
+            _ => None,
+        }
+    }
+
+    /// The id of the project settlement shown, if one is.
+    pub fn project_id(&self) -> Option<ItemId> {
+        match self.subject {
+            ExteriorSubject::Project(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Takes over how `old` (the view this one replaces, of the same
+    /// settlement) looked: its camera, climate, season and view settings.
+    pub fn keep_view_of(&mut self, old: &mut ExteriorView, library: &mut Arena2Library) {
+        self.camera = old.camera.clone();
+        self.view_settings = old.view_settings;
+        self.show_entrances = old.show_entrances;
+        self.show_dungeon_entrances = old.show_dungeon_entrances;
+        if old.season != self.season {
+            self.set_climate(self.climate, old.season, library);
+        }
+        if let (Some(project), Some(old_project)) = (self.project.as_mut(), old.project.as_mut()) {
+            // An open map window stays open.
+            project.map_picker = std::mem::take(&mut old_project.map_picker);
+            // So do the Land tool, its brush and what can be undone.
+            project.land.keep_from(&mut old_project.land);
+        }
+    }
+
+    /// Loads Daggerfall's outdoor cell `block_name` on its own, drawn in the
+    /// default climate, in the cell editor read-only (see [`cell_editor`]).
     pub fn cell(block_name: &str, library: &mut Arena2Library) -> (Self, Vec<String>) {
-        Self::load(
+        let (mut view, problems) = Self::load(
             ExteriorSubject::Cell(block_name.to_string()),
             block_name.to_string(),
             &[block_name.to_string()],
@@ -385,7 +903,43 @@ impl ExteriorView {
             Climate::DEFAULT,
             None,
             library,
-        )
+        );
+        view.edit_read_only(library);
+        (view, problems)
+    }
+
+    /// Draws the view in `climate` and `season`, for example those of the
+    /// settlement a cell is shown for.
+    pub fn show_in(&mut self, climate: Climate, season: Season, library: &mut Arena2Library) {
+        self.set_climate(climate, season, library);
+    }
+
+    /// Shows the cell as one of the settlement called `name`, opened from it
+    /// in a window of its own.
+    pub fn set_shown_in(&mut self, name: Option<String>) {
+        self.shown_in = name;
+    }
+
+    /// The id of the panel `name`: a cell window's own, so it does not share
+    /// its size and state with the main window's.
+    fn panel_id(&self, name: &str) -> egui::Id {
+        match self.shown_in {
+            None => egui::Id::new(name),
+            Some(_) => egui::Id::new((name, "cell_window")),
+        }
+    }
+
+    /// How many squares the settlement shown has (1 for a cell on its own).
+    pub fn square_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// The outdoor cell filling `square` of the settlement shown, as drawn
+    /// (Daggerfall Unity's substitute for a name that does not exist), or
+    /// `None` for an empty square.
+    pub fn square_cell(&self, square: usize) -> Option<&str> {
+        let cell = self.blocks.get(square)?;
+        (!cell.name.is_empty()).then_some(cell.found_name.as_str())
     }
 
     fn load(
@@ -405,10 +959,14 @@ impl ExteriorView {
             .enumerate()
             .map(|(index, name)| {
                 let (column, row) = (index % width, index / width);
-                let block = library
-                    .rmb_block(name)
-                    .map_err(|error| problems.push(format!("{name} could not be loaded: {error}")))
-                    .ok();
+                // A project settlement's square without a cell yet stays empty.
+                let block = match name.is_empty() {
+                    true => None,
+                    false => library
+                        .rmb_block(name)
+                        .map_err(|error| problems.push(format!("{name} could not be loaded: {error}")))
+                        .ok(),
+                };
                 ExteriorBlock {
                     name: name.clone(),
                     found_name: block.as_ref().map_or_else(|| name.clone(), |block| block.name.clone()),
@@ -451,27 +1009,7 @@ impl ExteriorView {
             index_in_region: place.index_in_region,
             building_key: 0,
         });
-        let mut people = HashMap::new();
-        for (cell_index, cell) in blocks.iter().enumerate() {
-            let Some(block) = &cell.block else { continue };
-            for (flat_index, flat) in block.flats.iter().enumerate() {
-                if flat.faction_id == 0 || flat.texture.archive == MARKER_TEXTURE_ARCHIVE {
-                    continue;
-                }
-                let gender = outdoor_gender(flat.texture, flat.flags, &references.flats);
-                let details = person_details(
-                    flat.texture,
-                    flat.faction_id,
-                    gender,
-                    flat.record_offset,
-                    person_place
-                        .ok_or("Made up where the person stands: open a settlement built with this cell"),
-                    unity,
-                    &references,
-                );
-                people.insert((cell_index, flat_index), details);
-            }
-        }
+        let people = outdoor_people(&blocks, person_place, unity, &references);
         let mut view = Self {
             subject,
             title,
@@ -504,6 +1042,15 @@ impl ExteriorView {
             show_entrances: true,
             show_dungeon_entrances: true,
             frame_selected: false,
+            project: None,
+            cell_edit: None,
+            edit_blocked: false,
+            drop_square: None,
+            menu_square: None,
+            square_drag: None,
+            shown_in: None,
+            land_object: None,
+            forget_land_model: None,
         };
         view.rebuild_scene(library);
         view.frame(library);
@@ -560,7 +1107,8 @@ impl ExteriorView {
                     );
                     doors_into_inside.entry(object_index).or_default().push((door.minimum, door.maximum));
                 }
-                if building.has_interior() {
+                // A project cell's buildings show their doors before they have an inside, to build it to.
+                if building.has_interior() || self.is_editable_cell() {
                     for &object_index in &models {
                         let object = &objects[object_index];
                         let crate::scene::SceneObjectKind::Model { model_id, .. } = object.kind else {
@@ -637,11 +1185,60 @@ impl ExteriorView {
             .iter()
             .map(|cell| RoomOutline { side: RMB_BLOCK_SIDE, ..RoomOutline::cell(cell.origin) })
             .collect();
+        self.land_object = None;
+        self.add_land(library);
     }
 
-    /// Points the camera at the whole location.
+    /// For a project settlement: draws it on the land of its whole map
+    /// pixel, shaped as its land is, in place of its cells' own flat ground;
+    /// for a project outdoor cell, on its own land.
+    fn add_land(&mut self, library: &mut Arena2Library) {
+        let Some(key) = self.land_key() else { return };
+        let Some(land) = self.land() else { return };
+        let model_id = land_model(&key, &self.blocks, &land.grid, self.climate, self.season, library);
+        if let Some(land) = self.land_mut() {
+            land.remake = false;
+        }
+        self.forget_land_model = Some(model_id);
+        for object in &mut self.scene.objects {
+            if object.name == GROUND_NAME {
+                object.visible = false;
+            }
+        }
+        self.land_object = Some(self.scene.objects.len());
+        self.scene.objects.push(SceneObject {
+            id: self.scene.objects.len() as u32 + 1,
+            name: GROUND_NAME.to_string(),
+            // It belongs to no cell.
+            group_index: usize::MAX,
+            kind: SceneObjectKind::Model { model_id, data: Default::default() },
+            position: Vec3::ZERO,
+            rotation_degrees: Vec3::ZERO,
+            visible: true,
+            next: None,
+            scale: None,
+            prefab: None,
+            folder: None,
+        });
+        self.building_of_object.push(None);
+    }
+
+    /// Makes the land's model again after the land changed.
+    fn remake_land(&mut self, library: &mut Arena2Library) {
+        let Some(key) = self.land_key() else { return };
+        let Some(land) = self.land() else { return };
+        self.forget_land_model =
+            Some(land_model(&key, &self.blocks, &land.grid, self.climate, self.season, library));
+        if let Some(land) = self.land_mut() {
+            land.remake = false;
+        }
+    }
+
+    /// Points the camera at the whole location (its cells, not the land round them).
     fn frame(&mut self, library: &mut Arena2Library) {
-        if let Some((minimum, maximum)) = self.scene.bounds(library) {
+        let cells: Vec<usize> =
+            (0..self.scene.objects.len()).filter(|&index| Some(index) != self.land_object).collect();
+        if let Some((minimum, maximum)) = self.scene.bounds_of(&cells, library) {
             self.camera.frame_bounds(minimum, maximum);
         }
     }
@@ -658,13 +1255,14 @@ impl ExteriorView {
     /// Frees the GPU images.
     pub fn release(&mut self, render_state: &egui_wgpu::RenderState) {
         self.target.release(render_state);
+        self.release_inside(render_state);
     }
 
     /// Adds the View menu entries.
     pub fn view_menu(&mut self, ui: &mut egui::Ui, library: &mut Arena2Library) {
         let label = match self.subject {
-            ExteriorSubject::Settlement(_) => "Frame settlement",
-            ExteriorSubject::Cell(_) => "Frame cell",
+            ExteriorSubject::Settlement(_) | ExteriorSubject::Project(_) => "Frame settlement",
+            ExteriorSubject::Cell(_) | ExteriorSubject::ProjectCell(_) => "Frame cell",
         };
         if ui.add(egui::Button::new(label).shortcut_text("Home")).clicked() {
             self.frame(library);
@@ -680,6 +1278,7 @@ impl ExteriorView {
 
     /// Handles the view's keyboard shortcuts: Home frames the view, Escape clears the selection.
     pub fn handle_shortcuts(&mut self, context: &egui::Context, library: &mut Arena2Library) {
+        self.handle_cell_shortcuts(context, library);
         if context.wants_keyboard_input() {
             return;
         }
@@ -749,6 +1348,19 @@ impl ExteriorView {
                 None => self.title.clone(),
             },
             ExteriorSubject::Cell(name) => format!("{name} ({})", rmb_block_kind(name)),
+            ExteriorSubject::ProjectCell(_) => format!("{} (your outdoor cell)", self.title),
+            ExteriorSubject::Project(_) => match &self.project {
+                Some(project) => {
+                    let location = &project.location;
+                    let kind = location.location_type.map_or("Location", |kind| kind.name());
+                    let placement = &project.settlement.location;
+                    match placement.map_pixel.is_some() || placement.replaces.is_some() {
+                        true => format!("{} ({kind}, {})", location.name, location.region_name),
+                        false => format!("{} ({kind}, not placed)", location.name),
+                    }
+                }
+                None => self.title.clone(),
+            },
         }
     }
 
@@ -756,9 +1368,11 @@ impl ExteriorView {
     pub fn status_text(&self, custom_names: &CustomNames, locations: &[LocationDefinition]) -> String {
         let description = self.description(locations);
         if let Some(building) = self.building_of(self.hovered_object) {
-            let hint = match building.has_interior {
-                true => "double-click to look inside",
-                false => "it has no inside",
+            let hint = match (self.is_editable_cell(), building.has_interior) {
+                (true, true) => "double-click to edit its inside",
+                (true, false) => "double-click to build its inside",
+                (false, true) => "double-click to look inside",
+                (false, false) => "it has no inside",
             };
             return format!(
                 "{description}: {} ({}) - {hint}",
@@ -770,16 +1384,39 @@ impl ExteriorView {
             ExteriorSubject::Settlement(_) => {
                 let hint = match self.hovered_block.and_then(|index| self.blocks.get(index)) {
                     Some(cell) => format!(
-                        "{} ({}) - double-click to open it",
+                        "{} ({}) - double-click to open it in a window of its own, right-click for more",
                         custom_names.room_label(&cell.found_name),
                         rmb_block_kind(&cell.found_name)
                     ),
-                    None => "Hover a cell to highlight it, double-click to open it; double-click a building with a \
-                             green entrance box to look inside, or a model with a red dungeon door to open the dungeon"
+                    None => "Hover a cell to highlight it, double-click to open it in a window of its own; \
+                             double-click a building with a green entrance box to look inside, or a model with a \
+                             red dungeon door to open the dungeon. Changing it offers to make a copy."
                         .to_string(),
                 };
                 format!("{description}: {} cells, read-only. {hint}", self.blocks.len())
             }
+            ExteriorSubject::Project(_) => {
+                let hint = match self.hovered_block.and_then(|index| self.blocks.get(index)) {
+                    Some(cell) if cell.name.is_empty() => {
+                        "An empty square - drag an outdoor cell from the project panel onto it".to_string()
+                    }
+                    Some(cell) => format!(
+                        "{} ({}) - double-click to edit it in a window of its own, drag to move it to another \
+                         square, Delete to empty its square, right-click for more",
+                        custom_names.room_label(&cell.found_name),
+                        rmb_block_kind(&cell.found_name)
+                    ),
+                    None => {
+                        "Drag outdoor cells from the project panel onto its squares, and drag its cells from \
+                             square to square; double-click a cell to edit it. Its name, type, size and place \
+                             are in its properties."
+                            .to_string()
+                    }
+                };
+                format!("{description}: {} squares. {hint}", self.blocks.len())
+            }
+            ExteriorSubject::ProjectCell(_) => self.project_cell_status(),
+            ExteriorSubject::Cell(_) if self.is_project_cell() => self.project_cell_status(),
             ExteriorSubject::Cell(_) => {
                 format!(
                     "{description}, read-only. Drawn in the {} climate, in {}.",
@@ -796,13 +1433,29 @@ impl ExteriorView {
         if self.view_settings.game_lighting != self.scene_at_night {
             self.rebuild_scene(resources.library);
         }
+        // Whatever changed one of Daggerfall's own cells (in its properties, say) is put back.
+        self.keep_read_only_cell(resources.library);
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         if handle_camera_input(&mut self.camera, ui, &response) {
             self.last_pointer_position = None;
         }
         let projection = ViewportProjection::new(&self.camera, rect);
-        if !response.dragged() {
+        // A settlement's cell dragged to another square: the square under the pointer.
+        if let Some(drag) = self.square_drag.as_mut() {
+            let to = response.interact_pointer_pos().or_else(|| response.hover_pos());
+            let land = self.project.as_ref().map(|project| &project.land.grid);
+            drag.to =
+                to.and_then(|pointer| square_at(&self.camera, &self.blocks, land, &projection, pointer));
+        }
+        // With the Land tool on, the pointer shapes the land instead of picking things.
+        self.sync_cell_land_tool();
+        let land_edit = self.shape_land(ui, &response, &projection);
+        let shaping = self.is_shaping_land();
+        if shaping {
+            (self.hovered_block, self.hovered_object) = (None, None);
+            self.last_pointer_position = None;
+        } else if !response.dragged() {
             let pointer_position = response.hover_pos();
             if pointer_position != self.last_pointer_position {
                 self.last_pointer_position = pointer_position;
@@ -812,26 +1465,49 @@ impl ExteriorView {
                 };
             }
         }
-        if response.clicked_by(egui::PointerButton::Primary) {
+        // The land's model is made again after it changed, and the renderer drops the old one.
+        if self.land().is_some_and(|land| land.remake) {
+            self.remake_land(resources.library);
+        }
+        if let Some(model_id) = self.forget_land_model.take() {
+            if let (Some(render_state), Some(renderer)) =
+                (resources.render_state, resources.renderer.as_deref_mut())
+            {
+                renderer.forget_model(render_state, model_id, &[]);
+            }
+        }
+        // A project outdoor cell is edited with the pointer; others are only looked at.
+        let (placement_preview, click_used) = match self.is_project_cell() {
+            true => self.edit_cell_in_view(ui, &response, &projection, resources),
+            false => (Vec::new(), false),
+        };
+        if response.clicked_by(egui::PointerButton::Primary) && !self.is_project_cell() && !shaping {
             self.selected_object = self.hovered_object;
         }
+        let selected_objects = self.objects_of_parts(&self.selected_parts());
         if std::mem::take(&mut self.frame_selected) {
             self.frame_selection(resources.library);
         }
-        let is_settlement = matches!(self.subject, ExteriorSubject::Settlement(_));
+        let is_settlement =
+            matches!(self.subject, ExteriorSubject::Settlement(_) | ExteriorSubject::Project(_));
         // The building under the pointer (its cell and place, and its models), and the selected one.
         let hovered_building = self
             .building_of(self.hovered_object)
             .map(|building| ((building.block, building.record), building.objects.clone()));
         let selected_building =
             self.building_of(self.selected_object).map(|building| (building.block, building.record));
-        // A building under the pointer is highlighted rather than its cell.
+        // A building under the pointer is highlighted rather than its cell;
+        // the square a dragged cell would land on is highlighted above all,
+        // with the square a cell moved from the view comes from.
+        let moved_from = self.square_drag.map(|drag| drag.from);
         let highlighted = self
-            .list_hovered_block
-            .or(self.hovered_block.filter(|_| hovered_building.is_none()))
+            .drop_square
+            .or(self.square_drag.and_then(|drag| drag.to))
+            .or(self.list_hovered_block)
+            .or(self.hovered_block.filter(|_| hovered_building.is_none() && self.square_drag.is_none()))
             .filter(|_| is_settlement);
         for (index, outline) in self.outlines.iter_mut().enumerate() {
-            outline.highlighted = highlighted == Some(index);
+            outline.highlighted = highlighted == Some(index) || moved_from == Some(index);
         }
         let hovered_key = hovered_building.as_ref().map(|(key, _)| *key);
         let highlighted_objects: Vec<usize> =
@@ -871,12 +1547,12 @@ impl ExteriorView {
             camera: &self.camera,
             selected_object: self.selected_object,
             hovered_object: self.hovered_object,
-            selected_objects: &[],
+            selected_objects: &selected_objects,
             hovered_objects: &[],
             highlighted_group: highlighted,
             highlighted_groups: &[],
             selected_groups: &[],
-            placement_preview: &[],
+            placement_preview: &placement_preview,
             highlighted_objects: &highlighted_objects,
             context_scene: None,
             water_planes: &[],
@@ -896,22 +1572,49 @@ impl ExteriorView {
             },
         };
         paint_scene(ui, rect, resources, &mut self.target, &request);
+        let square_edit = self.edit_squares(ui, &response, &projection, resources.custom_names);
+        // Where a building dragged from the project panel would be put.
+        if let Some(point) = self.building_drop_point().and_then(|point| projection.world_to_screen(point)) {
+            let stroke = egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color);
+            ui.painter_at(rect).circle_stroke(point, 10.0, stroke);
+            ui.painter_at(rect).text(
+                point + egui::vec2(14.0, -8.0),
+                egui::Align2::LEFT_BOTTOM,
+                "Drop to add this building here",
+                egui::FontId::proportional(13.0),
+                egui::Color32::WHITE,
+            );
+        }
 
         // The hovered building's name, or else the hovered cell's, next to the pointer.
         let hovered = self.hovered_block.filter(|_| is_settlement).and_then(|index| self.blocks.get(index));
+        let editable = self.is_editable_cell();
         let label = match (self.building_of(self.hovered_object), hovered) {
-            (Some(building), _) => Some(match building.has_interior {
-                true => format!("{}\nDouble-click to look inside", building.label()),
-                false => format!("{}\nIt has no inside", building.label()),
+            (Some(building), _) => Some(match (editable, building.has_interior) {
+                (true, true) => format!("{}\nDouble-click to edit its inside", building.label()),
+                (true, false) => format!("{}\nDouble-click to build its inside", building.label()),
+                (false, true) => format!("{}\nDouble-click to look inside", building.label()),
+                (false, false) => format!("{}\nIt has no inside", building.label()),
             }),
-            (None, Some(cell)) => Some(format!(
-                "{} ({})\nDouble-click to open this cell",
+            (None, Some(cell)) if !cell.name.is_empty() => Some(format!(
+                "{} ({})\nDouble-click to {} this cell",
                 resources.custom_names.room_label(&cell.found_name),
-                rmb_block_kind(&cell.found_name)
+                rmb_block_kind(&cell.found_name),
+                if self.project.is_some() { "edit" } else { "open" }
             )),
-            (None, None) => None,
+            (None, _) => None,
         };
-        if let (Some(label), Some(pointer)) = (label, response.hover_pos()) {
+        // A cell being moved says where it goes instead, and the land brush what it does.
+        let label = match self.square_drag {
+            Some(drag) => Some(self.square_drag_label(drag, resources.custom_names)),
+            None => label,
+        };
+        let label = match shaping {
+            true => self.draw_brush(ui, rect, &projection),
+            false => label,
+        };
+        let pointer = response.hover_pos().or_else(|| response.interact_pointer_pos());
+        if let (Some(label), Some(pointer)) = (label, pointer) {
             ui.painter_at(rect).text(
                 pointer + egui::vec2(16.0, 16.0),
                 egui::Align2::LEFT_TOP,
@@ -921,21 +1624,401 @@ impl ExteriorView {
             );
         }
 
-        if !response.double_clicked_by(egui::PointerButton::Primary) {
+        if let Some(edit) = land_edit.or(square_edit) {
+            return Some(edit);
+        }
+        // Painting or placing in a project outdoor cell, or shaping the land, does not open anything.
+        if click_used
+            || shaping
+            || !self.cell_selects()
+            || !response.double_clicked_by(egui::PointerButton::Primary)
+        {
             return None;
+        }
+        // A building of a project outdoor cell opens its inside to edit.
+        if self.is_editable_cell() {
+            if let Some(record) = self.building_of(self.hovered_object).map(|building| building.record) {
+                self.open_inside(record, resources.library);
+                return None;
+            }
         }
         // A building with an inside opens it, a dungeon door the dungeon; anything else in a settlement opens its cell.
         if let Some(building) = self.building_of(self.hovered_object).filter(|building| building.has_interior)
         {
             return self.interior_request(building);
         }
-        if let (ExteriorSubject::Settlement(location), Some(object)) = (&self.subject, self.hovered_object) {
-            if self.dungeon_doors.iter().any(|door| door.object == object) {
-                return Some(ExteriorOpen::DungeonUnder(*location));
+        if let Some(object) =
+            self.hovered_object.filter(|&object| self.dungeon_doors.iter().any(|door| door.object == object))
+        {
+            match (&self.subject, &self.project) {
+                (ExteriorSubject::Settlement(location), _) => {
+                    return Some(ExteriorOpen::DungeonUnder(*location))
+                }
+                (ExteriorSubject::Project(_), Some(project)) => {
+                    if let Some(dungeon) = &project.settlement.location.dungeon {
+                        return Some(ExteriorOpen::DaggerfallDungeon(dungeon.clone()));
+                    }
+                }
+                _ => {}
+            }
+            let _ = object;
+        }
+        // A settlement's cell opens in a window of its own, as a dungeon's cell does.
+        let square =
+            self.hovered_block.filter(|&square| self.square_cell(square).is_some() && is_settlement)?;
+        Some(ExteriorOpen::EditCell(square))
+    }
+
+    /// Shapes the land of a project settlement or project outdoor cell with
+    /// the pointer while its Land tool is on: holding the left button works
+    /// the brush on the land under the pointer (Shift swaps raising and
+    /// lowering), [ and ] make the brush smaller and larger, and Ctrl+Z and
+    /// Ctrl+Y undo and redo. Returns the settlement with its new land after a
+    /// stroke, an undo or a redo (a cell keeps its new land itself).
+    fn shape_land(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        projection: &ViewportProjection,
+    ) -> Option<ExteriorOpen> {
+        let pointer = response.hover_pos().or_else(|| response.interact_pointer_pos());
+        let ray = pointer.map(|pointer| {
+            self.camera.ray_through(projection.screen_to_ndc(pointer), aspect_ratio(projection.rect))
+        });
+        let land = self.land_mut()?;
+        if !land.shaping {
+            land.brush_point = None;
+            land.stroke = None;
+            return None;
+        }
+        let mut changed = false;
+        if !ui.ctx().wants_keyboard_input() {
+            use egui::{Key, KeyboardShortcut, Modifiers};
+            let shortcut = |modifiers, key| KeyboardShortcut::new(modifiers, key);
+            let (redo, undo, smaller, larger) = ui.input_mut(|input| {
+                // Ctrl+Shift+Z first: Ctrl+Z would match it too.
+                let redo = input.consume_shortcut(&shortcut(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
+                    || input.consume_shortcut(&shortcut(Modifiers::COMMAND, Key::Y));
+                let undo = input.consume_shortcut(&shortcut(Modifiers::COMMAND, Key::Z));
+                (redo, undo, input.key_pressed(Key::OpenBracket), input.key_pressed(Key::CloseBracket))
+            });
+            if land.stroke.is_none() && (undo || redo) {
+                changed = land.undo(redo);
+            }
+            let reach = &mut land.brush.radius;
+            if smaller {
+                *reach = (*reach / 1.25).max(*BRUSH_REACH.start());
+            }
+            if larger {
+                *reach = (*reach * 1.25).min(*BRUSH_REACH.end());
             }
         }
-        let cell = hovered?;
-        Some(ExteriorOpen::Cell(cell.found_name.clone()))
+        // The brush follows the land as it was when the stroke began, not the land it raises.
+        let followed = land.stroke.as_ref().unwrap_or(&land.grid);
+        land.brush_point = ray.and_then(|ray| followed.ray_hit(&ray));
+        let painting = response.is_pointer_button_down_on() && ui.input(|input| input.pointer.primary_down());
+        if painting {
+            if land.stroke.is_none() {
+                land.stroke = Some(land.grid.clone());
+                // Flattening brings the land to where the stroke begins.
+                land.brush.target = match land.brush.tool {
+                    LandTool::Flatten => land.brush_point.map_or(0.0, |point| point.y),
+                    _ => land.set_height,
+                };
+                land.remember();
+            }
+            if let Some(point) = land.brush_point {
+                let mut brush = land.brush;
+                if ui.input(|input| input.modifiers.shift) {
+                    brush.tool = match brush.tool {
+                        LandTool::Raise => LandTool::Lower,
+                        LandTool::Lower => LandTool::Raise,
+                        tool => tool,
+                    };
+                }
+                let seconds = ui.input(|input| input.stable_dt).min(0.1);
+                land.remake |= land.grid.paint(&brush, Vec2::new(point.x, point.z), seconds);
+            }
+            ui.ctx().request_repaint();
+        } else if land.stroke.take().is_some() {
+            changed = land.store();
+        }
+        match changed {
+            true => self.land_changed(),
+            false => None,
+        }
+    }
+
+    /// Draws the land brush's ring on the land under the pointer. Returns
+    /// what to say next to the pointer.
+    fn draw_brush(&self, ui: &egui::Ui, rect: egui::Rect, projection: &ViewportProjection) -> Option<String> {
+        let land = self.land()?;
+        let Some(point) = land.brush_point else {
+            return Some("Point at the land to shape it".to_string());
+        };
+        let (grid, middle) = (&land.grid, Vec2::new(point.x, point.z));
+        const STEPS: usize = 64;
+        let ring: Vec<egui::Pos2> = (0..STEPS)
+            .filter_map(|step| {
+                let angle = step as f32 / STEPS as f32 * std::f32::consts::TAU;
+                let at = middle + Vec2::new(angle.cos(), angle.sin()) * land.brush.radius;
+                projection.world_to_screen(Vec3::new(at.x, grid.height_at(at) + 0.1, at.y))
+            })
+            .collect();
+        let painter = ui.painter_at(rect);
+        let stroke = egui::Stroke::new(2.0_f32, BRUSH_COLOR);
+        match ring.len() == STEPS {
+            true => painter.add(egui::Shape::closed_line(ring, stroke)),
+            false => painter.add(egui::Shape::line(ring, stroke)),
+        };
+        let height = grid.height_at(middle);
+        if let Some(centre) = projection.world_to_screen(Vec3::new(point.x, height + 0.1, point.z)) {
+            painter.circle_filled(centre, 3.0, BRUSH_COLOR);
+        }
+        let tool = land.brush.tool;
+        let what = match tool {
+            LandTool::Raise => "Raise (Shift lowers)".to_string(),
+            LandTool::Lower => "Lower (Shift raises)".to_string(),
+            LandTool::Flatten if land.stroke.is_some() => format!("Flatten to {:+.1} m", land.brush.target),
+            LandTool::SetHeight => format!("Set height to {:+.1} m", land.set_height),
+            tool => tool.name().to_string(),
+        };
+        Some(format!("{what}\nLand here: {height:+.1} m"))
+    }
+
+    /// Does what a button of the land's tools does. Returns the settlement
+    /// with its new land, if it changed (a cell keeps its new land itself).
+    pub(super) fn press_land_button(&mut self, button: LandButton) -> Option<ExteriorOpen> {
+        let town = self.project.as_ref().map(|project| {
+            (project.settlement.width as i32 * CELL_TILES, project.settlement.height as i32 * CELL_TILES)
+        });
+        let land = self.land_mut()?;
+        let changed = match button {
+            LandButton::Undo => land.undo(false),
+            LandButton::Redo => land.undo(true),
+            LandButton::LevelTown => match town {
+                Some(corners) => land.change(|grid| grid.level((0, 0), corners)),
+                None => false,
+            },
+            LandButton::Clear => land.clear(),
+        };
+        match changed {
+            true => self.land_changed(),
+            false => None,
+        }
+    }
+
+    /// The Land section of a project settlement's properties: the Land
+    /// tool and its brush, undoing, and putting the land back.
+    fn show_land(&mut self, ui: &mut egui::Ui, action: &mut Option<ExteriorOpen>) {
+        let Some(project) = self.project.as_mut() else { return };
+        let mut pressed = None;
+        egui::CollapsingHeader::new("Land").id_salt("project_settlement_land").default_open(true).show(
+            ui,
+            |ui| {
+                let land = &mut project.land;
+                ui.toggle_value(&mut land.shaping, "⛰ Shape the land").on_hover_text(
+                    "While this is on, holding the left button in the view shapes the land under the brush, \
+                 instead of moving cells; the right button still turns the view. [ and ] change the \
+                 brush's size, and Ctrl+Z undoes.",
+                );
+                pressed = land_tools(ui, land, true);
+            },
+        );
+        if let Some(edit) = pressed.and_then(|button| self.press_land_button(button)) {
+            *action = Some(edit);
+        }
+    }
+
+    /// What a cell being moved to another square says next to the pointer.
+    fn square_drag_label(&self, drag: SquareDrag, custom_names: &CustomNames) -> String {
+        let label = |square: usize| {
+            self.square_cell(square).map(|name| custom_names.room_label(name)).unwrap_or_default()
+        };
+        let moved = label(drag.from);
+        match drag.to {
+            None => format!("{moved}\nDrop on a square of the settlement"),
+            Some(to) if to == drag.from => format!("{moved}\nDrag to another square"),
+            Some(to) => match self.square_cell(to) {
+                Some(_) => format!("{moved}\nDrop to swap it with {}", label(to)),
+                None => format!("{moved}\nDrop to move it here"),
+            },
+        }
+    }
+
+    /// For a settlement, what is done to its squares in the view, as a
+    /// dungeon's cells are moved in the dungeon view: an outdoor cell dragged
+    /// from the project panel is dropped onto the square under the pointer, a
+    /// cell dragged from its square goes to another (swapping places with
+    /// the cell there), Delete empties the square under the pointer, and a
+    /// square's right-click menu offers the rest. Returns a project
+    /// settlement as changed; one of Daggerfall's is not changed, and the
+    /// attempt is recorded (see [`Self::take_blocked_edit`]).
+    fn edit_squares(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        projection: &ViewportProjection,
+        custom_names: &mut CustomNames,
+    ) -> Option<ExteriorOpen> {
+        if !matches!(self.subject, ExteriorSubject::Settlement(_) | ExteriorSubject::Project(_)) {
+            return None;
+        }
+        let hovered_block = self.hovered_block;
+        let mut edited = None;
+        // An outdoor cell dragged from the panel, over the view.
+        let dragged = egui::DragAndDrop::payload::<DragPayload>(ui.ctx())
+            .and_then(|payload| match payload.as_ref() {
+                DragPayload::Daggerfall(OpenedItem::DaggerfallOutdoorCell(name)) => {
+                    Some(SettlementCell::daggerfall(name))
+                }
+                // One of the project's outdoor cells (the application checks it is one).
+                DragPayload::Project(id) => Some(SettlementCell {
+                    block_name: crate::project::outdoor_block_name(*id),
+                    cell: Some(*id),
+                }),
+                _ => None,
+            })
+            .filter(|_| response.contains_pointer());
+        self.drop_square = dragged.as_ref().and(hovered_block);
+        if let Some(square_cell) = dragged {
+            if ui.input(|input| input.pointer.any_released()) {
+                if let Some(square) = hovered_block {
+                    edited = self.change_squares(|cells| {
+                        if let Some(cell) = cells.get_mut(square) {
+                            *cell = square_cell;
+                        }
+                    });
+                }
+                egui::DragAndDrop::clear_payload(ui.ctx());
+                self.drop_square = None;
+            }
+        }
+
+        // A cell dragged from its square to another.
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && self.drop_square.is_none()
+            && !self.is_shaping_land()
+        {
+            let start =
+                ui.input(|input| input.pointer.press_origin()).or_else(|| response.interact_pointer_pos());
+            let from = start.and_then(|pointer| {
+                square_at(&self.camera, &self.blocks, self.land_grid(), projection, pointer)
+            });
+            self.square_drag = from
+                .filter(|&square| self.square_cell(square).is_some())
+                .map(|from| SquareDrag { from, to: Some(from) });
+        }
+        if response.drag_stopped() {
+            if let Some(drag) = self.square_drag.take() {
+                if let Some(to) = drag.to.filter(|&to| to != drag.from) {
+                    edited = self.change_squares(|cells| {
+                        if drag.from < cells.len() && to < cells.len() {
+                            cells.swap(drag.from, to);
+                        }
+                    });
+                }
+            }
+        }
+
+        // Delete empties the square under the pointer, in the view or in the cell list.
+        let target = match response.contains_pointer() {
+            true => hovered_block,
+            false => self.list_hovered_block,
+        };
+        if let Some(square) =
+            target.filter(|&square| self.square_cell(square).is_some() && self.square_drag.is_none())
+        {
+            if !ui.ctx().wants_keyboard_input()
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+            {
+                edited = self.change_squares(|cells| {
+                    if let Some(cell) = cells.get_mut(square) {
+                        *cell = SettlementCell::default();
+                    }
+                });
+            }
+        }
+
+        if response.secondary_clicked() {
+            self.menu_square = hovered_block;
+        }
+        let menu_square = self.menu_square;
+        // A project cell is named in the project panel; Daggerfall's cells get the user's own names.
+        let project_cell = menu_square
+            .and_then(|square| self.project.as_ref()?.settlement.cells.get(square)?.cell)
+            .is_some();
+        let is_project = self.project.is_some();
+        let mut emptied = None;
+        response.context_menu(|ui| {
+            let Some((square, cell)) = menu_square.and_then(|square| Some((square, self.blocks.get(square)?)))
+            else {
+                ui.label("Right-click a square of the settlement");
+                return;
+            };
+            ui.label(egui::RichText::new(format!("Column {}, row {}", cell.column + 1, cell.row + 1)).weak());
+            if cell.name.is_empty() {
+                ui.label("Empty: drag an outdoor cell from the project panel onto it");
+                return;
+            }
+            ui.strong(&cell.found_name);
+            if !project_cell {
+                show_room_name_field(ui, &cell.found_name, custom_names);
+            }
+            ui.separator();
+            let (label, hover) = match is_project {
+                true => ("Edit this cell…", "Edits the cell in a window of its own (or double-click it)"),
+                false => (
+                    "Open this cell…",
+                    "Opens the cell in a window of its own (or double-click it); changing it there offers to copy \
+                     it and the settlement",
+                ),
+            };
+            if ui.button(label).on_hover_text(hover).clicked() {
+                edited = Some(ExteriorOpen::EditCell(square));
+                ui.close_menu();
+            }
+            if ui
+                .button("Open on its own")
+                .on_hover_text("Opens the cell alone in the main window, with where it is used")
+                .clicked()
+            {
+                edited = Some(ExteriorOpen::Cell(cell.found_name.clone()));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui
+                .button("Empty this square")
+                .on_hover_text(
+                    "Takes the cell out of the settlement (Delete); drag another onto the square to fill it",
+                )
+                .clicked()
+            {
+                emptied = Some(square);
+                ui.close_menu();
+            }
+        });
+        if let Some(square) = emptied {
+            edited = self.change_squares(|cells| {
+                if let Some(cell) = cells.get_mut(square) {
+                    *cell = SettlementCell::default();
+                }
+            });
+        }
+        edited
+    }
+
+    /// The project settlement shown with `change` made to its squares, for
+    /// the application to make it so. One of Daggerfall's settlements is not
+    /// changed: the attempt is recorded instead (see [`Self::take_blocked_edit`]).
+    fn change_squares(&mut self, change: impl FnOnce(&mut Vec<SettlementCell>)) -> Option<ExteriorOpen> {
+        let Some(project) = self.project.as_ref() else {
+            self.edit_blocked = true;
+            return None;
+        };
+        let mut settlement = project.settlement.clone();
+        change(&mut settlement.cells);
+        (settlement != project.settlement).then(|| ExteriorOpen::EditSettlement(Box::new(settlement)))
     }
 
     /// The cell and the object under the pointer: the cell owning the object
@@ -956,18 +2039,16 @@ impl ExteriorView {
             camera_right: self.camera.right(),
         };
         if let Some(hit) = pick_object(&self.scene, library, &ray, &options) {
+            // The land round a project settlement is part of the cell over it, if any.
+            if Some(hit.object_index) == self.land_object {
+                return (square_of_point(&self.blocks, ray.point_at(hit.distance)), None);
+            }
             // The ground is part of its cell but not an object to select.
             let object = &self.scene.objects[hit.object_index];
-            let selectable = object.name != "Ground";
+            let selectable = object.name != GROUND_NAME;
             return (Some(object.group_index), selectable.then_some(hit.object_index));
         }
-        let Some(distance) = intersect_horizontal_plane(&ray, 0.0) else { return (None, None) };
-        let point = ray.point_at(distance);
-        let cell = self.blocks.iter().position(|cell| {
-            let local = point - cell.origin;
-            (0.0..RMB_BLOCK_SIDE).contains(&local.x) && (0.0..RMB_BLOCK_SIDE).contains(&local.z)
-        });
-        (cell, None)
+        (square_at(&self.camera, &self.blocks, self.land_grid(), projection, pointer), None)
     }
 
     /// Draws the properties panel on the right of `context`. Call it before [`Self::show`].
@@ -979,16 +2060,25 @@ impl ExteriorView {
         library: &mut Arena2Library,
     ) -> Option<ExteriorOpen> {
         let mut action = None;
-        egui::SidePanel::right("exterior_properties").resizable(true).default_width(280.0).show(
+        let exterior_properties_id = self.panel_id("exterior_properties");
+        egui::SidePanel::right(exterior_properties_id).resizable(true).default_width(280.0).show(
             context,
             |ui| {
                 ui.heading("Properties");
                 ui.separator();
                 if self.selected_object.is_some() {
-                    self.show_selected_object(ui, details, &mut action);
+                    egui::ScrollArea::vertical().id_salt("exterior_selected_scroll").show(ui, |ui| {
+                        self.show_selected_parts(ui, library);
+                        self.show_selected_object(ui, details, &mut action);
+                    });
                     return;
                 }
                 match self.subject.clone() {
+                    ExteriorSubject::ProjectCell(_) => {
+                        egui::ScrollArea::vertical().id_salt("project_cell_scroll").show(ui, |ui| {
+                            self.show_project_cell_properties(ui, details, library, &mut action);
+                        });
+                    }
                     ExteriorSubject::Settlement(index) => {
                         if let Some(location) = details.locations.get(index) {
                             self.show_settlement_properties(
@@ -1003,6 +2093,19 @@ impl ExteriorView {
                     }
                     ExteriorSubject::Cell(name) => {
                         self.show_cell_properties(ui, &name, details, custom_names, library, &mut action);
+                    }
+                    ExteriorSubject::Project(_) => {
+                        if let Some(location) = self.project.as_ref().map(|project| project.location.clone())
+                        {
+                            self.show_settlement_properties(
+                                ui,
+                                &location,
+                                details,
+                                custom_names,
+                                library,
+                                &mut action,
+                            );
+                        }
                     }
                 }
             },
@@ -1067,13 +2170,17 @@ impl ExteriorView {
         action: &mut Option<ExteriorOpen>,
     ) {
         let dungeons: Vec<(usize, &str)> = match &self.subject {
-            ExteriorSubject::Settlement(_) => details.dungeon.into_iter().collect(),
-            ExteriorSubject::Cell(_) => details.cell_dungeons.to_vec(),
+            ExteriorSubject::Settlement(_) | ExteriorSubject::Project(_) => {
+                details.dungeon.into_iter().collect()
+            }
+            ExteriorSubject::Cell(_) | ExteriorSubject::ProjectCell(_) => details.cell_dungeons.to_vec(),
         };
         if dungeons.is_empty() {
             let text = match self.subject {
-                ExteriorSubject::Settlement(_) => "The location's dungeon",
-                ExteriorSubject::Cell(_) => "The dungeon of each location built with this cell",
+                ExteriorSubject::Settlement(_) | ExteriorSubject::Project(_) => "The location's dungeon",
+                ExteriorSubject::Cell(_) | ExteriorSubject::ProjectCell(_) => {
+                    "The dungeon of each location built with this cell"
+                }
             };
             ui.add(egui::Label::new(text).wrap());
             return;
@@ -1247,7 +2354,8 @@ impl ExteriorView {
                 }
                 ui.end_row();
             });
-            if building.has_interior {
+            // A project cell's buildings have Edit inside… with their fields instead.
+            if building.has_interior && !self.is_editable_cell() {
                 ui.add_space(4.0);
                 let button = ui.button("Look inside").on_hover_text(
                     "Opens the building's inside in a window of its own (or double-click the building). The \
@@ -1260,6 +2368,7 @@ impl ExteriorView {
         }
         if clear {
             self.selected_object = None;
+            self.clear_cell_selection();
         }
     }
 
@@ -1348,53 +2457,90 @@ impl ExteriorView {
         library: &mut Arena2Library,
         action: &mut Option<ExteriorOpen>,
     ) {
+        let is_project = self.project.is_some();
+        if is_project {
+            self.show_project_settlement(ui, details, action);
+            self.show_land(ui, action);
+            ui.add_space(8.0);
+            ui.strong("In the game")
+                .on_hover_text("What the game makes of the settlement where it is placed");
+        } else {
+            let copy = ui.button("Make an editable copy").on_hover_text(
+                "Adds a copy of this settlement to your project, to change its cells, name, type and size \
+                 and place it in the world",
+            );
+            if copy.clicked() {
+                *action = Some(ExteriorOpen::CopyToProject);
+            }
+            ui.add_space(4.0);
+        }
+        // Not placed yet, a project settlement has no region or ids of its own.
+        let placed = self.project.as_ref().is_none_or(|project| {
+            project.settlement.location.map_pixel.is_some() || project.settlement.location.replaces.is_some()
+        });
         egui::Grid::new("settlement_property_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-            ui.label("Name");
-            ui.label(&location.name);
-            ui.end_row();
+            if !is_project {
+                ui.label("Name");
+                ui.label(&location.name);
+                ui.end_row();
+            }
 
             ui.label("Region");
-            ui.label(location.region_name);
+            ui.label(if placed { location.region_name } else { "Not placed yet" });
             ui.end_row();
 
-            ruler_row(ui, location.region_index, details.references);
+            if placed {
+                ruler_row(ui, location.region_index, details.references);
+            }
 
-            ui.label("Type").on_hover_text("The kind of location, which decides its icon on the travel map");
-            ui.label(location.location_type.map_or("Unknown", |kind| kind.name()));
-            ui.end_row();
+            if !is_project {
+                ui.label("Type")
+                    .on_hover_text("The kind of location, which decides its icon on the travel map");
+                ui.label(location.location_type.map_or("Unknown", |kind| kind.name()));
+                ui.end_row();
 
-            ui.label("Source").on_hover_text("Daggerfall's own locations are shown, not changed");
-            ui.label("Daggerfall (read-only)");
-            ui.end_row();
+                ui.label("Source").on_hover_text("Daggerfall's own locations are shown, not changed");
+                ui.label("Daggerfall (read-only)");
+                ui.end_row();
 
-            ui.label("Map").on_hover_text("Its pixel on the world map (column, row)");
-            ui.label(location.map_pixel.to_string());
-            ui.end_row();
+                ui.label("Map").on_hover_text("Its pixel on the world map (column, row)");
+                ui.label(location.map_pixel.to_string());
+                ui.end_row();
+            }
 
-            ui.label("Map id").on_hover_text(
-                "The location's map id as stored (MapTableData.MapId), which Daggerfall Unity's location files \
-                 and quests refer to it by",
-            );
-            ui.label(location.map_id.to_string());
-            ui.end_row();
+            if placed {
+                // A new location's ids are given on export.
+                let given_on_export = |value: String| match is_project && location.location_id == 0 {
+                    true => "Given on export".to_string(),
+                    false => value,
+                };
+                ui.label("Map id").on_hover_text(
+                    "The location's map id as stored (MapTableData.MapId), which Daggerfall Unity's location \
+                     files and quests refer to it by",
+                );
+                ui.label(location.map_id.to_string());
+                ui.end_row();
 
-            ui.label("Location id").on_hover_text(
-                "The id of the location's record, which the dungeon under it names as its exterior",
-            );
-            ui.label(location.location_id.to_string());
-            ui.end_row();
+                ui.label("Location id").on_hover_text(
+                    "The id of the location's record, which the dungeon under it names as its exterior",
+                );
+                ui.label(given_on_export(location.location_id.to_string()));
+                ui.end_row();
 
-            ui.label("Index").on_hover_text(
-                "Its place in its region's list of locations (LocationIndex): with the region, how Daggerfall \
-                 Unity's location files name it; it also seeds the names of its people",
-            );
-            ui.label(location.index_in_region.to_string());
-            ui.end_row();
+                ui.label("Index").on_hover_text(
+                    "Its place in its region's list of locations (LocationIndex): with the region, how \
+                     Daggerfall Unity's location files name it; it also seeds the names of its people",
+                );
+                ui.label(given_on_export(location.index_in_region.to_string()));
+                ui.end_row();
+            }
 
-            ui.label("Travel map")
-                .on_hover_text("Whether the travel map shows it from the start of the game");
-            ui.label(if location.discovered { "Shown from the start" } else { "Found while playing" });
-            ui.end_row();
+            if !is_project {
+                ui.label("Travel map")
+                    .on_hover_text("Whether the travel map shows it from the start of the game");
+                ui.label(if location.discovered { "Shown from the start" } else { "Found while playing" });
+                ui.end_row();
+            }
 
             ui.label("Climate").on_hover_text(
                 "The climate decides the ground, the trees and the buildings' textures, as the game draws \
@@ -1407,13 +2553,16 @@ impl ExteriorView {
             self.show_season_choice(ui, library);
             ui.end_row();
 
-            ui.label("Size").on_hover_text("Cells (RMB blocks) from west to east, and from south to north");
-            ui.label(format!("{} × {} cells", location.exterior.width, location.exterior.height));
-            ui.end_row();
+            if !is_project {
+                ui.label("Size")
+                    .on_hover_text("Cells (RMB blocks) from west to east, and from south to north");
+                ui.label(format!("{} × {} cells", location.exterior.width, location.exterior.height));
+                ui.end_row();
 
-            ui.label("Port").on_hover_text("Whether it is a port town, whose bank sells ships");
-            ui.label(if location.exterior.port_town { "Yes: its bank sells ships" } else { "No" });
-            ui.end_row();
+                ui.label("Port").on_hover_text("Whether it is a port town, whose bank sells ships");
+                ui.label(if location.exterior.port_town { "Yes: its bank sells ships" } else { "No" });
+                ui.end_row();
+            }
 
             let arrivals = self.arrival_points();
             ui.label("Arrival points").on_hover_text(
@@ -1426,21 +2575,23 @@ impl ExteriorView {
             });
             ui.end_row();
 
-            ui.label("Dungeon").on_hover_text("The dungeon under the location, if it has one");
-            match details.dungeon {
-                Some((dungeon_index, name)) => {
-                    if ui.link(name).on_hover_text("Open the dungeon").clicked() {
-                        *action = Some(ExteriorOpen::Dungeon(dungeon_index));
+            if !is_project {
+                ui.label("Dungeon").on_hover_text("The dungeon under the location, if it has one");
+                match details.dungeon {
+                    Some((dungeon_index, name)) => {
+                        if ui.link(name).on_hover_text("Open the dungeon").clicked() {
+                            *action = Some(ExteriorOpen::Dungeon(dungeon_index));
+                        }
+                    }
+                    None if location.has_dungeon => {
+                        ui.label("Yes");
+                    }
+                    None => {
+                        ui.label("None");
                     }
                 }
-                None if location.has_dungeon => {
-                    ui.label("Yes");
-                }
-                None => {
-                    ui.label("None");
-                }
+                ui.end_row();
             }
-            ui.end_row();
         });
         self.show_climate_note(ui);
 
@@ -1455,7 +2606,13 @@ impl ExteriorView {
         ui.add_space(6.0);
         ui.strong("Cells")
             .on_hover_text("Every cell (RMB block) of the location, row by row from the south-west");
-        ui.label(egui::RichText::new("Hover to highlight, double-click to open").weak());
+        let hint = match is_project {
+            true => {
+                "Hover to highlight, double-click to edit in a window of its own, Delete to empty its square"
+            }
+            false => "Hover to highlight, double-click to open in a window of its own",
+        };
+        ui.label(egui::RichText::new(hint).weak());
         let mut hovered_row = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (index, cell) in self.blocks.iter().enumerate() {
@@ -1475,20 +2632,225 @@ impl ExteriorView {
                     }
                 };
                 let response = response.on_hover_text(format!(
-                    "{}, column {} from the west, row {} from the south{substitute}\nDouble-click to open it",
+                    "{}, column {} from the west, row {} from the south{substitute}\nDouble-click to {} it in a \
+                     window of its own",
                     cell.found_name,
                     cell.column + 1,
-                    cell.row + 1
+                    cell.row + 1,
+                    if is_project { "edit" } else { "open" }
                 ));
                 if response.hovered() {
                     hovered_row = Some(index);
                 }
-                if response.double_clicked() {
-                    *action = Some(ExteriorOpen::Cell(cell.found_name.clone()));
+                if response.double_clicked() && !cell.name.is_empty() {
+                    *action = Some(ExteriorOpen::EditCell(index));
                 }
             }
         });
         self.list_hovered_block = hovered_row;
+    }
+
+    /// The editable part of a project settlement's properties: its name,
+    /// type, size and port, whether the travel map shows it, where it goes
+    /// in the world and the dungeon under it.
+    fn show_project_settlement(
+        &mut self,
+        ui: &mut egui::Ui,
+        details: &ExteriorDetails<'_>,
+        action: &mut Option<ExteriorOpen>,
+    ) {
+        let Some(project) = self.project.as_mut() else { return };
+        let original = project.settlement.clone();
+        let mut edited = original.clone();
+        let mut open_map = false;
+        ui.strong("Your settlement");
+        egui::Grid::new("project_settlement_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            ui.label("Name").on_hover_text("Its name in the game, on the travel map and in quests");
+            let field = ui.text_edit_singleline(&mut project.name_draft);
+            let typed = project.name_draft.trim();
+            if field.lost_focus() && !typed.is_empty() && typed != original.name {
+                edited.name = typed.to_string();
+            }
+            if !field.has_focus() && typed.is_empty() {
+                project.name_draft = original.name.clone();
+            }
+            ui.end_row();
+
+            ui.label("Source");
+            ui.label(match &original.based_on {
+                Some(source) => format!("Your project (a copy of {})", source.label()),
+                None => "Your project".to_string(),
+            });
+            ui.end_row();
+
+            ui.label("Type").on_hover_text("The kind of location, which decides its icon on the travel map");
+            egui::ComboBox::from_id_salt("project_settlement_type")
+                .selected_text(edited.location.location_type.name())
+                .show_ui(ui, |ui| {
+                    for kind in LocationType::ALL {
+                        ui.selectable_value(&mut edited.location.location_type, kind, kind.name());
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Size").on_hover_text(format!(
+                "Cells (RMB blocks) from west to east, and from south to north, up to {MAX_SETTLEMENT_SIDE} \
+                 each. Cells keep their place; new squares are empty."
+            ));
+            ui.horizontal(|ui| {
+                let (mut width, mut height) = (original.width, original.height);
+                ui.add(egui::DragValue::new(&mut width).range(1..=MAX_SETTLEMENT_SIDE).speed(0.05));
+                ui.label("×");
+                ui.add(egui::DragValue::new(&mut height).range(1..=MAX_SETTLEMENT_SIDE).speed(0.05));
+                ui.label("cells");
+                if (width, height) != (original.width, original.height) {
+                    edited.resize(width, height);
+                }
+            });
+            ui.end_row();
+
+            ui.label("Port").on_hover_text("Whether it is a port town, whose bank sells ships");
+            ui.checkbox(&mut edited.location.port_town, "Its bank sells ships");
+            ui.end_row();
+
+            ui.label("Travel map").on_hover_text("Whether the travel map shows it from the start of the game");
+            ui.checkbox(&mut edited.location.discovered, "Shown from the start");
+            ui.end_row();
+
+            ui.label("Map position").on_hover_text(
+                "Its spot on the world map, in map pixels. It belongs to the region of that spot. It can also \
+                 take the place of one of Daggerfall's locations.",
+            );
+            ui.horizontal(|ui| {
+                match (&original.location.replaces, original.location.map_pixel) {
+                    (Some(_), _) => {
+                        ui.label(project.location.map_pixel.to_string());
+                    }
+                    (None, Some(pixel)) => {
+                        ui.label(pixel.to_string());
+                    }
+                    (None, None) => {
+                        ui.label("Not placed");
+                    }
+                }
+                let button = ui
+                    .add_enabled(details.world.is_some(), egui::Button::new("Map…"))
+                    .on_hover_text("Opens the world map to choose its spot, or a location to replace")
+                    .on_disabled_hover_text("The world map needs MAPS.BSA in the ARENA2 folder");
+                open_map = button.clicked();
+                if original.location.map_pixel.is_some() || original.location.replaces.is_some() {
+                    let remove = ui.button("Remove").on_hover_text("Takes it off the world map");
+                    if remove.clicked() {
+                        edited.location.map_pixel = None;
+                        edited.location.replaces = None;
+                    }
+                }
+            });
+            ui.end_row();
+
+            if let Some(replaced) = &original.location.replaces {
+                ui.label("Replaces").on_hover_text(
+                    "The Daggerfall location it takes the place of: on export it replaces that location in the \
+                     game, keeping its spot and its ids, which quests know it by",
+                );
+                ui.label(replaced.label());
+                ui.end_row();
+            }
+
+            ui.label("Dungeon").on_hover_text(
+                "The Daggerfall dungeon under it, which its cells' dungeon doors lead into. A copy keeps its \
+                 original's; replacing a location keeps that location's.",
+            );
+            ui.horizontal(|ui| {
+                match (&original.location.dungeon, details.dungeon) {
+                    (Some(_), Some((dungeon_index, name))) => {
+                        if ui.link(name).on_hover_text("Open the dungeon").clicked() {
+                            *action = Some(ExteriorOpen::Dungeon(dungeon_index));
+                        }
+                    }
+                    (Some(dungeon), None) => {
+                        ui.label(dungeon.label());
+                    }
+                    (None, _) => {
+                        ui.label("None");
+                    }
+                }
+                if original.location.dungeon.is_some() {
+                    let remove = ui
+                        .small_button("✖")
+                        .on_hover_text("No dungeon under it: its dungeon doors then lead nowhere");
+                    if remove.clicked() {
+                        edited.location.dungeon = None;
+                    }
+                }
+            });
+            ui.end_row();
+        });
+        let empty = original.cells.iter().filter(|cell| cell.is_empty()).count();
+        if empty > 0 {
+            ui.colored_label(
+                NOTE_COLOR,
+                format!(
+                    "{empty} square(s) have no cell yet: drag outdoor cells from the project panel (Settlements > \
+                     Cells) onto them in the view"
+                ),
+            );
+        }
+        if open_map {
+            let pixel = original
+                .location
+                .map_pixel
+                .or_else(|| original.location.replaces.as_ref().map(|_| project.location.map_pixel));
+            project.map_picker.open(pixel);
+        }
+        if edited != original {
+            *action = Some(ExteriorOpen::EditSettlement(Box::new(edited)));
+        }
+    }
+
+    /// Draws the world map window of a project settlement, when it is open.
+    /// Returns the settlement placed where the user chose.
+    pub fn show_map_window(
+        &mut self,
+        context: &egui::Context,
+        request: &SettlementMapRequest<'_>,
+    ) -> Option<ExteriorOpen> {
+        let project = self.project.as_mut()?;
+        let placement = &project.settlement.location;
+        let current =
+            placement.map_pixel.or_else(|| placement.replaces.as_ref().map(|_| project.location.map_pixel));
+        let map_request = MapPickRequest {
+            world: request.world,
+            dungeon_name: &project.settlement.name,
+            current,
+            current_is_project_dungeon: true,
+            other_dungeons: request.others,
+            read_only: false,
+            placement_blocked: None,
+            daggerfall_dungeons: request.daggerfall_dungeons,
+            kind: PlacedKind::Settlement,
+            daggerfall_locations: request.daggerfall_locations,
+        };
+        let choice = project.map_picker.show(context, &map_request)?;
+        let mut settlement = project.settlement.clone();
+        settlement.location.map_pixel = Some(choice.pixel());
+        settlement.location.replaces = match choice {
+            MapChoice::Spot(_) => None,
+            MapChoice::Replace(replaced, _) => {
+                // The dungeon under the location replaced stays under it, unless the settlement has one.
+                if settlement.location.dungeon.is_none() {
+                    settlement.location.dungeon = request
+                        .daggerfall_dungeons
+                        .iter()
+                        .find(|dungeon| {
+                            dungeon.region_index == replaced.region_index && dungeon.name == replaced.name
+                        })
+                        .map(DungeonReference::to);
+                }
+                Some(replaced)
+            }
+        };
+        Some(ExteriorOpen::EditSettlement(Box::new(settlement)))
     }
 
     /// The properties of an outdoor cell: what it holds, and the settlements using it.
@@ -1501,6 +2863,27 @@ impl ExteriorView {
         library: &mut Arena2Library,
         action: &mut Option<ExteriorOpen>,
     ) {
+        let copy = match &self.shown_in {
+            Some(settlement) => ui.button(format!("Make an editable copy for {settlement}")).on_hover_text(
+                format!(
+                    "Adds a copy of this cell to your project, in its place in {settlement}, to change its \
+                     buildings, models, flats, ground and trees here. A settlement of Daggerfall's own is \
+                     copied first. Daggerfall's own cell is not changed."
+                ),
+            ),
+            None => ui.button("Make an editable copy").on_hover_text(
+                "Adds a copy of this cell to your project and opens it, to change its buildings, models, flats, \
+                 ground and trees. Daggerfall's own cell is not changed.",
+            ),
+        };
+        if copy.clicked() {
+            *action = Some(ExteriorOpen::CopyToProject);
+        }
+        // The cell editor's tools, which offer a copy when used.
+        if self.is_project_cell() {
+            self.show_cell_tools(ui, library);
+            ui.add_space(4.0);
+        }
         let block = self.blocks.first().and_then(|cell| cell.block.as_ref());
         let buildings = block.map(RmbBlock::building_types).unwrap_or_default();
         let (models, flats) = block.map_or((0, 0), |block| (block.models.len(), block.flats.len()));
@@ -1686,4 +3069,230 @@ fn show_buildings(ui: &mut egui::Ui, id: &str, buildings: &[u8]) {
             });
         }
     });
+}
+
+/// Who each person outdoors in `blocks` is, by cell and flat. Their names
+/// are made from where they stand: `person_place`, the settlement (without
+/// one they have none), with Daggerfall Unity's word lists `unity`.
+fn outdoor_people(
+    blocks: &[ExteriorBlock],
+    person_place: Option<PersonPlace>,
+    unity: Option<&crate::unity_install::UnityText>,
+    references: &GameReferences,
+) -> HashMap<(usize, usize), PersonDetails> {
+    let mut people = HashMap::new();
+    for (cell_index, cell) in blocks.iter().enumerate() {
+        let Some(block) = &cell.block else { continue };
+        for (flat_index, flat) in block.flats.iter().enumerate() {
+            if flat.faction_id == 0 || flat.texture.archive == MARKER_TEXTURE_ARCHIVE {
+                continue;
+            }
+            let gender = outdoor_gender(flat.texture, flat.flags, &references.flats);
+            let details = person_details(
+                flat.texture,
+                flat.faction_id,
+                gender,
+                flat.record_offset,
+                person_place.ok_or("Made up where the person stands: open a settlement built with this cell"),
+                unity,
+                references,
+            );
+            people.insert((cell_index, flat_index), details);
+        }
+    }
+    people
+}
+
+#[cfg(test)]
+mod tests {
+    //! These read a real Daggerfall installation, as `tests/real_data.rs`
+    //! does: set `DAGGERFALL_ARENA2` to an `ARENA2` folder to run them;
+    //! without it they return at once.
+
+    use super::*;
+
+    /// The library in the folder `DAGGERFALL_ARENA2` names, if it is set.
+    pub(super) fn open_library() -> Option<Arena2Library> {
+        let folder = std::path::PathBuf::from(std::env::var_os("DAGGERFALL_ARENA2")?);
+        Some(Arena2Library::open(&folder).expect("ARENA2 folder should load"))
+    }
+
+    #[test]
+    fn moves_and_empties_only_a_project_settlements_squares() {
+        let Some(mut library) = open_library() else { return };
+        let locations = library.locations();
+        let index = locations
+            .iter()
+            .position(|location| {
+                let names = &location.exterior.block_names;
+                names.len() >= 2 && names[0] != names[1]
+            })
+            .expect("a location with two different cells");
+        let location = &locations[index];
+        let references = library.references();
+        let namer = BuildingNamer { unity: None, references: &references };
+
+        // Daggerfall's own: nothing changes, and the try is recorded.
+        let (mut view, _) = ExteriorView::settlement(index, location, Climate::DEFAULT, &namer, &mut library);
+        assert_eq!(view.square_count(), location.exterior.block_names.len());
+        assert!(view.square_cell(0).is_some() && view.square_cell(1).is_some());
+        assert!(view.change_squares(|cells| cells.swap(0, 1)).is_none());
+        assert!(view.take_blocked_edit());
+
+        // A copy in the project: the two cells swap places, or one square empties.
+        let settlement = ProjectSettlement::copied_from(1, "Copy", location, None);
+        let world = library.world_map();
+        let place = crate::settlement::location_of(&settlement, world.as_deref(), &locations);
+        let (mut view, _) =
+            ExteriorView::project_settlement(&settlement, place, Climate::DEFAULT, &namer, &mut library);
+        let Some(ExteriorOpen::EditSettlement(swapped)) = view.change_squares(|cells| cells.swap(0, 1))
+        else {
+            panic!("a project settlement's cells move");
+        };
+        assert_eq!((&swapped.cells[0], &swapped.cells[1]), (&settlement.cells[1], &settlement.cells[0]));
+        let Some(ExteriorOpen::EditSettlement(emptied)) =
+            view.change_squares(|cells| cells[1] = SettlementCell::default())
+        else {
+            panic!("a project settlement's square empties");
+        };
+        assert!(emptied.cells[1].is_empty() && !emptied.cells[0].is_empty());
+        // Nothing changed is nothing to do.
+        assert!(view.change_squares(|_| {}).is_none());
+        assert!(!view.take_blocked_edit());
+    }
+
+    #[test]
+    fn a_project_settlement_stands_on_its_shaped_land_which_can_be_undone() {
+        let Some(mut library) = open_library() else { return };
+        let locations = library.locations();
+        let location = locations
+            .iter()
+            .find(|location| location.exterior.width == 2 && location.exterior.height == 2)
+            .expect("a location of two by two cells");
+        let references = library.references();
+        let namer = BuildingNamer { unity: None, references: &references };
+        let mut settlement = ProjectSettlement::copied_from(7, "Hill", location, None);
+        settlement.land.set(8, 8, 5.0);
+        let world = library.world_map();
+        let place = crate::settlement::location_of(&settlement, world.as_deref(), &locations);
+        let (mut view, _) = ExteriorView::project_settlement(
+            &settlement,
+            place.clone(),
+            Climate::DEFAULT,
+            &namer,
+            &mut library,
+        );
+
+        // The land of the whole map pixel is drawn, raised as shaped, in place of the cells' flat ground.
+        let land = view.land_object.expect("the land is drawn");
+        let SceneObjectKind::Model { model_id, .. } = view.scene.objects[land].kind else { panic!() };
+        let mesh = library.model(model_id).unwrap();
+        let side = crate::land::MAP_PIXEL_TILES as f32 * crate::land::TILE_SIDE;
+        assert!((mesh.bounds_max.x - mesh.bounds_min.x - side).abs() < 0.01);
+        assert!((mesh.bounds_max.y - 5.0).abs() < 0.05, "{}", mesh.bounds_max.y);
+        let grounds = view.scene.objects.iter().filter(|object| object.name == GROUND_NAME);
+        assert!(grounds.filter(|object| object.visible).count() == 1);
+        // Framing the view frames the town, not its whole map pixel.
+        view.frame(&mut library);
+        assert!(view.camera.target.x > 0.0 && view.camera.target.x < 2.0 * RMB_BLOCK_SIDE);
+
+        // Levelling the town keeps the shape before, to undo.
+        let Some(ExteriorOpen::EditSettlement(level)) = view.press_land_button(LandButton::LevelTown) else {
+            panic!("levelling the shaped town changes it");
+        };
+        assert!(level.land.is_flat() && view.land().unwrap().remake);
+        let Some(ExteriorOpen::EditSettlement(undone)) = view.press_land_button(LandButton::Undo) else {
+            panic!("undo")
+        };
+        assert_eq!(undone.land.height(8, 8), 5.0);
+        assert_eq!(view.land_grid().unwrap().height(8, 8), 5.0);
+        let Some(ExteriorOpen::EditSettlement(redone)) = view.press_land_button(LandButton::Redo) else {
+            panic!("redo")
+        };
+        assert!(redone.land.is_flat());
+        // Levelling level land changes nothing, and keeps no undo step.
+        let steps = view.land().unwrap().undo.len();
+        assert!(view.press_land_button(LandButton::LevelTown).is_none());
+        assert_eq!(view.land().unwrap().undo.len(), steps);
+
+        // The land's model is made again, with the same id, and a new view of
+        // the settlement keeps the brush and what can be undone.
+        view.remake_land(&mut library);
+        assert_eq!(view.forget_land_model, Some(model_id));
+        let (mut again, _) =
+            ExteriorView::project_settlement(&redone, place, Climate::DEFAULT, &namer, &mut library);
+        again.keep_view_of(&mut view, &mut library);
+        assert_eq!(again.project.as_ref().unwrap().land.undo.len(), steps);
+    }
+
+    #[test]
+    fn an_outdoor_cells_land_goes_with_it_into_the_settlements_that_use_it() {
+        use crate::project::{outdoor_block_name, Project};
+        let Some(mut library) = open_library() else { return };
+        let data = library.rmb_data("TVRNAL01.RMB").unwrap();
+        let mut project = Project::default();
+        let id = project.add_outdoor_cell("Hill", None, data);
+        project.outdoor_cell_mut(id).unwrap().land.set(8, 8, 6.0);
+        let cell = project.outdoor_cell(id).unwrap().clone();
+
+        // In the cell editor it stands on its land, drawn after its parts, which are still found.
+        let mut view = ExteriorView::project_cell(&cell, &mut library);
+        let land = view.land_object.expect("the cell's land is drawn");
+        assert_eq!(land, view.scene.objects.len() - 1);
+        let edit = view.cell_edit.as_ref().unwrap();
+        assert_eq!(edit.first_flat + edit.parts.flats.len(), land);
+        let SceneObjectKind::Model { model_id, .. } = view.scene.objects[land].kind else { panic!() };
+        let mesh = library.model(model_id).unwrap();
+        assert!((mesh.bounds_max.x - mesh.bounds_min.x - RMB_BLOCK_SIDE).abs() < 0.01);
+        assert!((mesh.bounds_max.y - 6.0).abs() < 0.05, "{}", mesh.bounds_max.y);
+        // Flattened with the Land tool, the cell keeps its new land; undone, its hill again.
+        assert!(view.press_land_button(LandButton::Clear).is_none());
+        assert!(view.edited_cell().unwrap().land.is_flat());
+        view.press_land_button(LandButton::Undo);
+        assert_eq!(view.edited_cell().unwrap().land.height(8, 8), 6.0);
+        // One of Daggerfall's own cells has no land to shape.
+        let (daggerfall, _) = ExteriorView::cell("TVRNAL01.RMB", &mut library);
+        assert!(daggerfall.land().is_none() && daggerfall.land_object.is_none());
+
+        // A settlement of two cells, Daggerfall's to the west and this one to the east.
+        crate::outdoor_cell::register_project_cells(&project, &mut library);
+        let town = project.add_empty_settlement("Hillside");
+        let mut settlement = project.settlement(town).unwrap().clone();
+        settlement.resize(2, 1);
+        settlement.cells[0] = SettlementCell::daggerfall("TVRNAL01.RMB");
+        settlement.cells[1] = SettlementCell { block_name: outdoor_block_name(id), cell: Some(id) };
+        settlement.land.set(3, 3, 1.0);
+        let land = crate::settlement::land_of(&settlement, &library);
+        assert_eq!(land.height(24, 8), 6.0);
+        // Where the two cells meet, half of it.
+        assert_eq!(land.height(16, 8), 0.0);
+        assert_eq!((land.height(3, 3), land.height(24, 9)), (1.0, 0.0));
+        let mut hill_edge = cell.land.clone();
+        hill_edge.set(0, 8, 3.0);
+        library.set_project_rmb_land(&outdoor_block_name(id), &hill_edge);
+        assert_eq!(crate::settlement::land_of(&settlement, &library).height(16, 8), 1.5);
+        library.set_project_rmb_land(&outdoor_block_name(id), &cell.land);
+
+        // The settlement's view shows the cell's hill under its own shape, and keeps only its own.
+        let locations = library.locations();
+        let world = library.world_map();
+        let place = crate::settlement::location_of(&settlement, world.as_deref(), &locations);
+        let references = library.references();
+        let namer = BuildingNamer { unity: None, references: &references };
+        let (mut view, _) =
+            ExteriorView::project_settlement(&settlement, place, Climate::DEFAULT, &namer, &mut library);
+        assert_eq!(view.land_grid().unwrap().height(24, 8), 6.0);
+        assert_eq!(view.land_grid().unwrap().height(3, 3), 1.0);
+        let Some(ExteriorOpen::EditSettlement(level)) = view.press_land_button(LandButton::LevelTown) else {
+            panic!("levelling changes the town");
+        };
+        // Levelled, its own shape cancels the cell's hill in the town.
+        assert_eq!(level.land.height(24, 8), -6.0);
+        assert_eq!(view.land_grid().unwrap().height(24, 8), 0.0);
+        let Some(ExteriorOpen::EditSettlement(cleared)) = view.press_land_button(LandButton::Clear) else {
+            panic!("clearing changes the town");
+        };
+        assert!(cleared.land.is_flat());
+        assert_eq!(view.land_grid().unwrap().height(24, 8), 6.0);
+    }
 }

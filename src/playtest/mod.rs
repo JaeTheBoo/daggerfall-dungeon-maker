@@ -42,7 +42,7 @@ use crate::arena2::{
 use crate::encounters::DungeonType;
 use crate::export::{json, ModExtras, ModFiles, ScaledCell};
 use crate::music::DungeonSong;
-use crate::project::{CellCategory, DungeonLocation, ItemId, Project};
+use crate::project::{CellCategory, DungeonLocation, ItemId, Project, SettlementCell};
 use crate::scene::{
     FlatData, Scene, SceneObject, SceneObjectKind, ADDED_OBJECTS_GROUP, MARKER_TEXTURE_ARCHIVE,
 };
@@ -87,6 +87,9 @@ pub struct TestPlan {
     pub arrival: Arrival,
     /// Whether the land is flat and bare (for something on its own).
     pub flat_land: bool,
+    /// A settlement's shaped land, as the test mod reads it (see
+    /// [`crate::land::LandShape::script_text`]); `None` for the land as the game makes it.
+    pub land: Option<String>,
     /// The season to start in (the middle of summer, or of winter); `None`
     /// for the game's own start date, in winter.
     pub season: Option<Season>,
@@ -109,6 +112,9 @@ impl TestPlan {
             format!("map_y={}", self.map_pixel.y),
             format!("flat={}", self.flat_land),
         ];
+        if let Some(land) = &self.land {
+            lines.push(format!("land={land}"));
+        }
         let arrival = match self.arrival {
             Arrival::InsideDungeon => "inside",
             Arrival::DungeonEntrance => "entrance",
@@ -219,6 +225,7 @@ pub fn daggerfall_dungeon(
                 map_pixel: pixel,
                 arrival: Arrival::DungeonEntrance,
                 flat_land: false,
+                land: None,
                 season: None,
                 world_data: Vec::new(),
                 content: None,
@@ -307,6 +314,7 @@ pub fn project_dungeon(
                 map_pixel: pixel,
                 arrival: Arrival::DungeonEntrance,
                 flat_land: false,
+                land: None,
                 season: None,
                 world_data,
                 content: content::of_export(mod_files),
@@ -409,6 +417,7 @@ pub fn dungeon_on_its_own(dungeon: DungeonOnItsOwn, library: &mut Arena2Library)
     let pixel =
         places::empty_map_pixel(&world, None, near).ok_or("There is no empty spot on the map to test in")?;
     let region_index = world.region_at(pixel).ok_or("The empty spot found is in the sea")?;
+    let name = unique_test_name(&name, region_index, &library.locations());
     let mut used_ids: std::collections::HashSet<u16> = library.location_ids().iter().copied().collect();
     let location_id =
         crate::export::new_location_id(pixel, &mut used_ids).ok_or("There are no free location ids")?;
@@ -526,6 +535,7 @@ pub fn dungeon_on_its_own(dungeon: DungeonOnItsOwn, library: &mut Arena2Library)
         map_pixel: pixel,
         arrival: Arrival::InsideDungeon,
         flat_land: true,
+        land: None,
         season: None,
         world_data,
         content: content::of_extras(extras),
@@ -550,6 +560,7 @@ pub fn settlement(
             map_pixel: location.map_pixel,
             arrival: Arrival::Travel,
             flat_land: false,
+            land: None,
             season: None,
             world_data: Vec::new(),
             content: None,
@@ -618,6 +629,148 @@ pub fn outdoor_cell(
     })
 }
 
+/// A test of the project settlement `id` of `project`. On its own it is
+/// drawn in the climate `climate`, with the player at `spot`; where it is,
+/// it is written as an export writes it, and the player arrives as
+/// travelling there does.
+pub fn project_settlement(
+    project: &Project,
+    id: ItemId,
+    setting: Setting,
+    climate: u8,
+    spot: Vec2,
+    library: &mut Arena2Library,
+) -> Result<TestPlan, String> {
+    let settlement = project.settlement(id).ok_or("The settlement is no longer in the project")?;
+    // Its outdoor cells of the project are read as Daggerfall's are.
+    crate::outdoor_cell::register_project_cells(project, library);
+    let name = match settlement.name.trim() {
+        "" => "Unnamed settlement".to_string(),
+        name => name.to_string(),
+    };
+    if settlement.cells.iter().any(SettlementCell::is_empty) {
+        return Err(format!(
+            "{name} has squares without a cell: drag outdoor cells onto them before testing it"
+        ));
+    }
+    let world = library.world_map();
+    let locations = library.locations();
+    let location = crate::settlement::location_of(settlement, world.as_deref(), &locations);
+    // Its shaped land, and its cells', goes with it, wherever it is tested.
+    let land = crate::settlement::land_of(settlement, library);
+    let land = (!land.is_flat()).then(|| land.script_text());
+    let plan = match setting {
+        Setting::WhereItIs => {
+            let check = crate::export::settlements::check_settlements(project, library)
+                .into_iter()
+                .find(|check| check.id == id)
+                .ok_or("The settlement is no longer in the project")?;
+            if !check.placed {
+                return Err(format!(
+                    "{name} is not placed on the world map yet, so it can only be tested on its own"
+                ));
+            }
+            if !check.problems.is_empty() {
+                return Err(format!(
+                    "{name} cannot be tested where it is yet:\n{}",
+                    check.problems.join("\n")
+                ));
+            }
+            let ids = crate::export::new_location_ids(project, &library.location_ids());
+            let location_id = ids.get(&id).copied().unwrap_or(0);
+            let file = crate::export::settlements::settlement_file(settlement, location_id, library)?;
+            let prefix = format!("{}/", crate::export::WORLD_DATA_FOLDER);
+            let file_name = file.path.strip_prefix(&prefix).unwrap_or(&file.path).to_string();
+            let (cell_files, content) = own_cell_data(&settlement.block_names(), library)?;
+            let mut world_data = vec![(file_name, file.contents)];
+            world_data.extend(cell_files);
+            Ok(TestPlan {
+                title: format!("{name} where it is"),
+                map_pixel: location.map_pixel,
+                arrival: Arrival::Travel,
+                flat_land: false,
+                land: None,
+                season: None,
+                world_data,
+                content,
+                notes: check.notes,
+            })
+        }
+        Setting::OnItsOwn => {
+            let mut blocks = Vec::new();
+            for cell in &settlement.cells {
+                let block = library
+                    .rmb_block(&cell.block_name)
+                    .map_err(|error| format!("{}: {error}", cell.block_name))?;
+                blocks.push(block);
+            }
+            let block_refs: Vec<&crate::arena2::RmbBlock> = blocks.iter().collect();
+            let exterior = LocationExterior {
+                width: settlement.width,
+                height: settlement.height,
+                block_names: settlement.block_names(),
+                buildings: crate::export::settlements::exported_buildings(&settlement.buildings, &block_refs),
+                port_town: settlement.location.port_town,
+            };
+            let dungeons = library.dungeons();
+            let dungeon = crate::settlement::dungeon_of(settlement, &dungeons);
+            let dungeon_blocks = dungeon
+                .map(|dungeon| {
+                    dungeon
+                        .blocks
+                        .iter()
+                        .map(|block| json::DungeonBlock {
+                            x: block.grid_x as i8,
+                            z: block.grid_z as i8,
+                            is_starting_block: block.is_starting_block,
+                            block_name: block.block_name.clone(),
+                            water_level: 0,
+                            castle_block: false,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Near where it is, or where it was copied from.
+            let placement = &settlement.location;
+            let near = match placement.map_pixel.is_some() || placement.replaces.is_some() {
+                true => Some(location.map_pixel),
+                false => settlement.based_on.as_ref().and_then(|original| {
+                    locations
+                        .iter()
+                        .find(|location| original.is_location(location))
+                        .map(|location| location.map_pixel)
+                }),
+            };
+            exterior_on_its_own(ExteriorOnItsOwn {
+                name,
+                location_type: placement.location_type,
+                exterior,
+                dungeon_type: dungeon.and_then(|dungeon| dungeon.dungeon_type),
+                dungeon_blocks,
+                climate,
+                spot,
+                near: near
+                    .unwrap_or(MapPixel::new(crate::arena2::MAP_WIDTH / 2, crate::arena2::MAP_HEIGHT / 2)),
+                library,
+            })
+        }
+    };
+    plan.map(|plan| TestPlan { land, ..plan })
+}
+
+/// `name`, or the same with " (test)" after it if a location of the region
+/// `region_index` is already called so: Daggerfall Unity cannot load a
+/// region where two locations share a name.
+fn unique_test_name(name: &str, region_index: usize, locations: &[LocationDefinition]) -> String {
+    let taken = locations
+        .iter()
+        .any(|location| location.region_index == region_index && location.name.eq_ignore_ascii_case(name));
+    match taken {
+        true => format!("{name} (test)"),
+        false => name.to_string(),
+    }
+}
+
 /// What [`exterior_on_its_own`] makes a location of.
 struct ExteriorOnItsOwn<'library> {
     name: String,
@@ -650,6 +803,7 @@ fn exterior_on_its_own(request: ExteriorOnItsOwn<'_>) -> Result<TestPlan, String
         .or_else(|| places::empty_map_pixel(&world, None, near))
         .ok_or("There is no empty spot on the map to test in")?;
     let region_index = world.region_at(pixel).ok_or("The empty spot found is in the sea")?;
+    let location_name = unique_test_name(&name, region_index, &library.locations());
     let mut used_ids: std::collections::HashSet<u16> = library.location_ids().iter().copied().collect();
     let location_id =
         crate::export::new_location_id(pixel, &mut used_ids).ok_or("There are no free location ids")?;
@@ -662,7 +816,7 @@ fn exterior_on_its_own(request: ExteriorOnItsOwn<'_>) -> Result<TestPlan, String
         ));
     }
     let location = json::Location::new_dungeon(json::NewDungeon {
-        name: &name,
+        name: &location_name,
         region_index,
         pixel,
         location_type,
@@ -675,16 +829,47 @@ fn exterior_on_its_own(request: ExteriorOnItsOwn<'_>) -> Result<TestPlan, String
         exterior: &exterior,
         blocks: dungeon_blocks,
     });
+    // The project's own outdoor cells go with it.
+    let (cell_files, content) = own_cell_data(&exterior.block_names, library)?;
+    let mut world_data =
+        vec![(location_file_name(&location_name, region_index), crate::export::to_json(&location))];
+    world_data.extend(cell_files);
     Ok(TestPlan {
         title: format!("{name} on its own"),
         map_pixel: pixel,
         arrival: Arrival::Spot(spot),
         flat_land: true,
+        land: None,
         season: None,
-        world_data: vec![(location_file_name(&name, region_index), crate::export::to_json(&location))],
-        content: None,
+        world_data,
+        content,
         notes,
     })
+}
+
+/// Test world data (file names and contents) and the content a test carries.
+type OwnCellData = (Vec<(String, String)>, Option<ModFiles>);
+
+/// The block files of the project's own outdoor cells among `block_names`
+/// (as `library` has them registered), as a test's world data, and the
+/// content carrying the models of the user's own they hold.
+fn own_cell_data(block_names: &[String], library: &Arena2Library) -> Result<OwnCellData, String> {
+    let names: Vec<String> =
+        block_names.iter().filter(|name| library.is_project_rmb_block(name)).cloned().collect();
+    let prefix = format!("{}/", crate::export::WORLD_DATA_FOLDER);
+    let files = crate::export::outdoor_cell_files(&names, library)?
+        .into_iter()
+        .map(|file| (file.path.strip_prefix(&prefix).unwrap_or(&file.path).to_string(), file.contents))
+        .collect();
+    let models: std::collections::BTreeSet<u32> = names
+        .iter()
+        .filter_map(|name| library.project_rmb_block(name))
+        .flat_map(|data| data.model_ids())
+        .filter(|&model_id| crate::custom_models::is_custom_model(model_id))
+        .collect();
+    let mut extras = ModExtras::default();
+    extras.add_custom_models(models, library)?;
+    Ok((files, content::of_extras(extras)))
 }
 
 /// The name of a new location's file, which Daggerfall Unity finds by its
@@ -917,6 +1102,7 @@ mod tests {
             map_pixel: MapPixel::new(120, 340),
             arrival: Arrival::Spot(Vec2::new(51.5, 40.0)),
             flat_land: true,
+            land: None,
             season: Some(Season::Summer),
             world_data: Vec::new(),
             content: None,

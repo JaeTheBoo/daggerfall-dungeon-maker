@@ -11,6 +11,9 @@
 //! (`TerrainHelper.SetLocationTiles` and the `DaggerfallTilemapTextureArray`
 //! shader). Records past the archive's mark blend space around walled cities,
 //! where the land around shows: it is drawn as the climate's plain ground.
+//! A project settlement is drawn on the land of its whole map pixel instead
+//! ([`land_mesh`]): its cells' tiles under them, plain ground round them, all
+//! raised and lowered as the settlement's land is shaped (see [`crate::land`]).
 //!
 //! The models are drawn with the textures of the climate and season, as
 //! Daggerfall Unity swaps them (see [`ClimateTextures`]); the ground and the
@@ -24,8 +27,11 @@ use crate::arena2::{
     Arena2Library, Climate, GroundTile, MeshVertex, ModelMesh, RmbBlock, Season, SubMesh, TextureKey,
     RMB_BLOCK_SIDE,
 };
+use crate::land::LandGrid;
 use crate::scene::{FlatData, ModelData, Scene, SceneObject, SceneObjectKind};
 
+/// The name of the ground's object in a cell's scene.
+pub const GROUND_NAME: &str = "Ground";
 /// Ground tiles along each side of a cell.
 const GROUND_TILES: usize = 16;
 /// Side of one ground tile, in world units.
@@ -54,31 +60,38 @@ pub fn cell_scene(
     let (ground_archive, nature_archive) =
         (climate.ground_archive_in(season), climate.nature_archive_in(season));
     let mut objects = Vec::with_capacity(1 + block.models.len() + block.flats.len());
-    let mut add = |name: String, kind: SceneObjectKind, position: Vec3, yaw_degrees: f32| {
-        objects.push(SceneObject {
-            id: objects.len() as u32 + 1,
-            name,
-            group_index,
-            kind,
-            position,
-            rotation_degrees: Vec3::new(0.0, yaw_degrees, 0.0),
-            visible: true,
-            next: None,
-            scale: None,
-            prefab: None,
-            folder: None,
-        });
-    };
+    let mut add =
+        |name: String, kind: SceneObjectKind, position: Vec3, rotation: Vec3, scale: Option<Vec3>| {
+            objects.push(SceneObject {
+                id: objects.len() as u32 + 1,
+                name,
+                group_index,
+                kind,
+                position,
+                rotation_degrees: rotation,
+                visible: true,
+                next: None,
+                scale,
+                prefab: None,
+                folder: None,
+            });
+        };
 
     if block.ground.len() == GROUND_TILES * GROUND_TILES {
-        let key = format!("ground {} {ground_archive}", block.name);
+        // A project's cell can change its ground, so the model is known by its tiles too.
+        let tiles: Vec<u8> = block.ground.iter().map(|tile| tile.to_byte()).collect();
+        let tiles_hash = tiles.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        let key = format!("ground {} {ground_archive} {tiles_hash:016x}", block.name);
         let ground_id = library
             .generated_model(&key, |library, id| ground_mesh(id, &block.ground, ground_archive, library));
         add(
-            "Ground".to_string(),
+            GROUND_NAME.to_string(),
             SceneObjectKind::Model { model_id: ground_id, data: ModelData::default() },
             Vec3::ZERO,
-            0.0,
+            Vec3::ZERO,
+            None,
         );
     }
     for model in &block.models {
@@ -86,7 +99,8 @@ pub fn cell_scene(
             format!("Model {}", model.model_id),
             SceneObjectKind::Model { model_id: model.model_id, data: ModelData::default() },
             model.position,
-            model.yaw_degrees,
+            model.rotation_degrees,
+            model.scale,
         );
     }
     for flat in &block.flats {
@@ -113,7 +127,8 @@ pub fn cell_scene(
             name,
             SceneObjectKind::Flat { texture, data },
             flat.base_position + Vec3::new(0.0, height / 2.0, 0.0),
-            0.0,
+            Vec3::ZERO,
+            None,
         );
     }
     Scene { block_name: block.name.clone(), objects }
@@ -225,15 +240,64 @@ fn climate_texture_set(archive: u16) -> Option<(u16, bool)> {
 /// The ground of a cell: a square for each of its `tiles` (as an RMB block
 /// stores them), textured from `archive`, facing up.
 fn ground_mesh(model_id: u32, tiles: &[GroundTile], archive: u16, library: &mut Arena2Library) -> ModelMesh {
+    let placed: Vec<(i32, i32, GroundTile)> = tiles
+        .iter()
+        .enumerate()
+        .map(|(index, &tile)| {
+            // Rows are stored from the north; the cell's z grows to the north.
+            let (column, row_from_north) = (index % GROUND_TILES, index / GROUND_TILES);
+            (column as i32, (GROUND_TILES - 1 - row_from_north) as i32, tile)
+        })
+        .collect();
+    tiles_mesh(model_id, &placed, None, archive, library)
+}
+
+/// The tile of `block`'s ground at `column` from the west and `row` from the
+/// south (each 0 to 15), if the block has a ground.
+pub fn block_tile(block: &RmbBlock, column: usize, row: usize) -> Option<GroundTile> {
+    if block.ground.len() != GROUND_TILES * GROUND_TILES || column >= GROUND_TILES || row >= GROUND_TILES {
+        return None;
+    }
+    // Rows are stored from the north.
+    block.ground.get((GROUND_TILES - 1 - row) * GROUND_TILES + column).copied()
+}
+
+/// The ground of a settlement's whole map pixel (or of a cell on its own),
+/// shaped as `land` is: where `tile_at` gives a tile (by its column and row
+/// from the settlement's south-west corner, as its cells have them), that
+/// tile, and elsewhere the climate's plain ground, textured from `archive`.
+pub fn land_mesh(
+    model_id: u32,
+    land: &LandGrid,
+    tile_at: impl Fn(i32, i32) -> Option<GroundTile>,
+    archive: u16,
+    library: &mut Arena2Library,
+) -> ModelMesh {
+    let area = land.area();
+    let plain = GroundTile { record: PLAIN_GROUND_RECORD, rotated: false, flipped: false };
+    let mut placed = Vec::with_capacity((area.size * area.size) as usize);
+    for row in area.south..area.south + area.size {
+        for column in area.west..area.west + area.size {
+            placed.push((column, row, tile_at(column, row).unwrap_or(plain)));
+        }
+    }
+    tiles_mesh(model_id, &placed, Some(land), archive, library)
+}
+
+/// Ground tiles, each a square at its column (from the west) and row (from
+/// the south), textured from `archive` and raised as `land` is (or flat).
+fn tiles_mesh(
+    model_id: u32,
+    tiles: &[(i32, i32, GroundTile)],
+    land: Option<&LandGrid>,
+    archive: u16,
+    library: &mut Arena2Library,
+) -> ModelMesh {
     let mut submeshes: BTreeMap<u8, SubMesh> = BTreeMap::new();
     let mut sizes: BTreeMap<u8, Vec2> = BTreeMap::new();
     let records = library.texture_record_count(archive);
-    for (index, tile) in tiles.iter().enumerate() {
-        // Rows are stored from the north; the cell's z grows to the north.
-        let (column, row_from_north) = (index % GROUND_TILES, index / GROUND_TILES);
-        let row = GROUND_TILES - 1 - row_from_north;
-        let (west, south) = (column as f32 * GROUND_TILE_SIDE, row as f32 * GROUND_TILE_SIDE);
-        let (east, north) = (west + GROUND_TILE_SIDE, south + GROUND_TILE_SIDE);
+    let (mut bounds_min, mut bounds_max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for &(column, row, tile) in tiles {
         // A record past the archive's (63, in a few cells) leaves the land
         // around showing: the climate's plain ground.
         let record = match usize::from(tile.record) < records {
@@ -255,28 +319,38 @@ fn ground_mesh(model_id: u32, tiles: &[GroundTile], archive: u16, library: &mut 
         // Corners as the tile is seen from above: north-west, north-east, south-east, south-west,
         // each with where it is across (east) and down (south) the tile.
         let corners = [
-            (Vec3::new(west, GROUND_HEIGHT, north), Vec2::new(0.0, 0.0)),
-            (Vec3::new(east, GROUND_HEIGHT, north), Vec2::new(1.0, 0.0)),
-            (Vec3::new(east, GROUND_HEIGHT, south), Vec2::new(1.0, 1.0)),
-            (Vec3::new(west, GROUND_HEIGHT, south), Vec2::new(0.0, 1.0)),
+            (column, row + 1, Vec2::new(0.0, 0.0)),
+            (column + 1, row + 1, Vec2::new(1.0, 0.0)),
+            (column + 1, row, Vec2::new(1.0, 1.0)),
+            (column, row, Vec2::new(0.0, 1.0)),
         ];
-        for (position, across) in corners {
+        for (corner_column, corner_row, across) in corners {
+            let (height, normal) = match land {
+                Some(land) => {
+                    (land.height(corner_column, corner_row), land.normal(corner_column, corner_row))
+                }
+                None => (0.0, Vec3::Y),
+            };
+            let position = Vec3::new(
+                corner_column as f32 * GROUND_TILE_SIDE,
+                GROUND_HEIGHT + height,
+                corner_row as f32 * GROUND_TILE_SIDE,
+            );
+            (bounds_min, bounds_max) = (bounds_min.min(position), bounds_max.max(position));
             submesh.vertices.push(MeshVertex {
                 position,
-                normal: Vec3::Y,
-                uv_texels: tile_image_point(*tile, across) * size,
+                normal,
+                uv_texels: tile_image_point(tile, across) * size,
             });
         }
-        // South-west, north-east, south-east and south-west, north-west, north-east: facing up.
+        // South-west, north-east, south-east and south-west, north-west, north-east: facing up,
+        // split from the south-west corner to the north-east one, as Unity's terrain is.
         submesh.indices.extend([first + 3, first + 1, first + 2, first + 3, first, first + 1]);
     }
-    let side = RMB_BLOCK_SIDE;
-    ModelMesh {
-        model_id,
-        submeshes: submeshes.into_values().collect(),
-        bounds_min: Vec3::new(0.0, GROUND_HEIGHT, 0.0),
-        bounds_max: Vec3::new(side, GROUND_HEIGHT, side),
+    if tiles.is_empty() {
+        (bounds_min, bounds_max) = (Vec3::ZERO, Vec3::ZERO);
     }
+    ModelMesh { model_id, submeshes: submeshes.into_values().collect(), bounds_min, bounds_max }
 }
 
 /// The point of a tile's image (0 to 1 across and down it) seen at `point`

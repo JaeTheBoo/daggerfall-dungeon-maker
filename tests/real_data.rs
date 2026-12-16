@@ -414,6 +414,14 @@ fn describes_every_model() {
     }));
     let ranked = catalog.exterior_models.windows(2).all(|pair| pair[0].room_count >= pair[1].room_count);
     assert!(ranked, "exterior models are listed most widely used first");
+
+    // Inside buildings: rooms, furniture and the five inside doors.
+    println!("{} interior models", catalog.interior_models.len());
+    assert!(catalog.interior_models.len() > 100);
+    for model_id in [31006, 41005] {
+        assert!(catalog.interior_models.iter().any(|model| model.model_id == model_id), "{model_id}");
+    }
+    assert!(catalog.interior_models.iter().any(|model| (9000..9005).contains(&model.model_id)));
 }
 
 #[test]
@@ -2109,4 +2117,880 @@ fn tests_carry_imported_models_music_skies_and_scaled_objects() {
     assert!(content.files.iter().all(|file| !file.path.starts_with("WorldData/")));
     assert!(plan.world_data.iter().any(|(name, _)| name.starts_with("locationnew-Hold_of_Tests-")));
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn copies_places_exports_and_tests_settlements() {
+    use daggerfall_dungeon_maker::arena2::MapPixel;
+    use daggerfall_dungeon_maker::buildings::is_named_building;
+    use daggerfall_dungeon_maker::export::settlements::{check_settlements, exported_buildings};
+    use daggerfall_dungeon_maker::export::{build_mod, ModFiles};
+    use daggerfall_dungeon_maker::playtest::{self, Arrival, Setting};
+    use daggerfall_dungeon_maker::project::{
+        LocationReference, ModDetails, Project, ProjectEntry, ProjectSettlement, SettlementCell,
+    };
+
+    let Some(mut library) = open_library() else { return };
+    let locations = library.locations();
+    let dungeons = library.dungeons();
+    let world = library.world_map().unwrap();
+    let city = locations
+        .iter()
+        .filter(|location| location.name == "Daggerfall")
+        .max_by_key(|location| location.exterior.block_names.len())
+        .unwrap()
+        .clone();
+    let castle = dungeons
+        .iter()
+        .find(|dungeon| dungeon.region_index == city.region_index && dungeon.name == city.name)
+        .expect("the dungeon under Daggerfall");
+
+    // A copy keeps its cells, list of buildings and dungeon, and is not placed.
+    let mut project = Project::default();
+    let id = project.new_id();
+    let copy = ProjectSettlement::copied_from(id, "Daggerfall-Copy", &city, Some(castle));
+    assert_eq!((copy.width, copy.height), (city.exterior.width, city.exterior.height));
+    assert_eq!(copy.block_names(), city.exterior.block_names);
+    assert_eq!(copy.location.map_pixel, None);
+    project.add(ProjectEntry::Settlement(copy), None);
+    let checks = check_settlements(&project, &mut library);
+    assert!(!checks[0].placed && !checks[0].is_ready());
+
+    // Its named buildings are written with the entries the game hands them.
+    let blocks: Vec<_> =
+        city.exterior.block_names.iter().map(|name| library.rmb_block(name).unwrap()).collect();
+    let block_refs: Vec<_> = blocks.iter().collect();
+    let written = exported_buildings(&city.exterior.buildings, &block_refs);
+    let named = |list: &[daggerfall_dungeon_maker::arena2::LocationBuilding]| -> Vec<(u8, u16, u16, u8)> {
+        list.iter()
+            .filter(|building| is_named_building(building.building_type))
+            .map(|building| {
+                (building.building_type, building.name_seed, building.faction_id, building.quality)
+            })
+            .collect()
+    };
+    assert_eq!(named(&written), named(&city.exterior.buildings));
+    assert_eq!(written.len(), block_refs.iter().map(|block| block.buildings.len()).sum::<usize>());
+    assert!(written.windows(2).all(|pair| pair[0].sector <= pair[1].sector));
+
+    // In the original's place, it keeps what the game's map table knows it by.
+    project.settlement_mut(id).unwrap().location.replaces = Some(LocationReference::to_location(&city));
+    let check = check_settlements(&project, &mut library).remove(0);
+    assert!(check.is_ready(), "{:?}", check.problems);
+    assert!(check.notes.iter().any(|note| note.contains("still know it as Daggerfall")), "{:?}", check.notes);
+    let mod_files: ModFiles =
+        build_mod(&project, &mut library, &ModDetails::default(), "Settlements", &[id], false).unwrap();
+    assert_eq!(mod_files.settlements, ["Daggerfall-Copy"]);
+    let path = format!("WorldData/location-{}-{}.json", city.region_index, city.index_in_region);
+    let file = mod_files.files.iter().find(|file| file.path == path).expect("the replacement's file");
+    let location: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+    assert_eq!(location["MapTableData"]["MapId"], city.map_id);
+    assert_eq!(location["Exterior"]["RecordElement"]["Header"]["LocationId"], city.location_id);
+    assert_eq!(location["Exterior"]["RecordElement"]["Header"]["Unknown2"], city.index_in_region);
+    assert_eq!(location["HasDungeon"], true);
+    assert_eq!(location["Dungeon"]["Blocks"].as_array().unwrap().len(), castle.blocks.len());
+    assert_eq!(location["Exterior"]["BuildingCount"], written.len());
+    assert_eq!(location["Exterior"]["ExteriorData"]["Width"], city.exterior.width);
+
+    // At a free spot of its own, it is a new location; its name must be its own in its region.
+    let home = city.map_pixel;
+    let free = (-20..=20)
+        .flat_map(|dx| (-20..=20).map(move |dy| MapPixel::new(home.x + dx, home.y + dy)))
+        .find(|&pixel| {
+            world.region_at(pixel) == Some(city.region_index) && world.locations_at(pixel).next().is_none()
+        })
+        .expect("a free spot nearby");
+    {
+        let settlement = project.settlement_mut(id).unwrap();
+        settlement.location.replaces = None;
+        settlement.location.map_pixel = Some(free);
+        settlement.name = "Daggerfall".to_string();
+    }
+    let check = check_settlements(&project, &mut library).remove(0);
+    assert!(
+        check.problems.iter().any(|problem| problem.contains("already has a location called")),
+        "{:?}",
+        check.problems
+    );
+    project.settlement_mut(id).unwrap().name = "Newfall".to_string();
+    let check = check_settlements(&project, &mut library).remove(0);
+    assert!(check.is_ready(), "{:?}", check.problems);
+    let mod_files =
+        build_mod(&project, &mut library, &ModDetails::default(), "Settlements", &[id], false).unwrap();
+    let path = format!("WorldData/locationnew-Newfall-{}.json", city.region_index);
+    let file = mod_files.files.iter().find(|file| file.path == path).expect("the new location's file");
+    let location: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+    assert_eq!(location["Name"], "Newfall");
+    let location_id = location["Exterior"]["RecordElement"]["Header"]["LocationId"].as_u64().unwrap();
+    assert!(location_id >= 40_000);
+    assert!(location["Exterior"]["Buildings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|building| building["LocationId"] == location_id));
+
+    // Without its dungeon, it is a location without one.
+    project.settlement_mut(id).unwrap().location.dungeon = None;
+    let mod_files =
+        build_mod(&project, &mut library, &ModDetails::default(), "Settlements", &[id], false).unwrap();
+    let file = mod_files.files.iter().find(|file| file.path == path).unwrap();
+    let location: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+    assert_eq!(
+        (location["HasDungeon"].clone(), location["MapTableData"]["DungeonType"].clone()),
+        (serde_json::json!(false), serde_json::json!("NoDungeon"))
+    );
+
+    // An empty settlement cannot be exported or tested until its squares are filled.
+    let empty = project.add_empty_settlement("Emptyton");
+    project.settlement_mut(empty).unwrap().location.map_pixel = Some(free);
+    let check =
+        check_settlements(&project, &mut library).into_iter().find(|check| check.id == empty).unwrap();
+    assert!(
+        check.problems.iter().any(|problem| problem.contains("squares have no cell")),
+        "{:?}",
+        check.problems
+    );
+    assert!(check
+        .problems
+        .iter()
+        .any(|problem| problem.contains("Newfall, in this project, is already at its spot")));
+    assert!(playtest::project_settlement(
+        &project,
+        empty,
+        Setting::OnItsOwn,
+        231,
+        glam::Vec2::ZERO,
+        &mut library
+    )
+    .is_err());
+
+    // A cell with a tavern gets the tavern an entry of its own, so it has a name.
+    let tavern_cell = library.rmb_block("TVRNAL01.RMB").unwrap();
+    let mut settlement = project.settlement(empty).unwrap().clone();
+    settlement.cells[0] = SettlementCell::daggerfall("TVRNAL01.RMB");
+    let added = daggerfall_dungeon_maker::settlement::fit_buildings(&mut settlement, &[Some(&tavern_cell)]);
+    let named_here = tavern_cell
+        .buildings
+        .iter()
+        .filter(|building| is_named_building(building.data.building_type))
+        .count();
+    assert_eq!(added, named_here);
+    assert!(added > 0);
+
+    // Tested on its own on flat land, or where it is, arriving as travel does.
+    project.settlement_mut(empty).unwrap().location.map_pixel = None;
+    let plan = playtest::project_settlement(
+        &project,
+        id,
+        Setting::OnItsOwn,
+        231,
+        glam::Vec2::new(10.0, 10.0),
+        &mut library,
+    )
+    .unwrap();
+    assert!(plan.flat_land && plan.world_data.len() == 1);
+    assert!(plan.world_data[0].1.contains("\"Name\": \"Newfall\""), "the name is free in the test's region");
+    let plan =
+        playtest::project_settlement(&project, id, Setting::WhereItIs, 231, glam::Vec2::ZERO, &mut library)
+            .unwrap();
+    assert_eq!((plan.map_pixel, plan.arrival, plan.flat_land), (free, Arrival::Travel, false));
+    assert!(plan.world_data[0].0.starts_with("locationnew-Newfall-"));
+}
+
+#[test]
+fn copies_edits_exports_and_tests_outdoor_cells() {
+    use daggerfall_dungeon_maker::arena2::{MapPixel, RmbData, RmbPart, TextureKey};
+    use daggerfall_dungeon_maker::export::build_mod;
+    use daggerfall_dungeon_maker::export::settlements::check_settlements;
+    use daggerfall_dungeon_maker::outdoor_cell::register_project_cells;
+    use daggerfall_dungeon_maker::playtest;
+    use daggerfall_dungeon_maker::project::{ModDetails, Project, SettlementCell};
+
+    let Some(mut library) = open_library() else { return };
+
+    // Every cell of Daggerfall reads back from its stored form as it lays out,
+    // and its town map drawn again covers most of what the game's covers.
+    let (mut agree, mut stored) = (0usize, 0usize);
+    for name in library.rmb_block_names().iter().step_by(25) {
+        let data = library.rmb_data(name).unwrap();
+        let block = library.rmb_block(name).unwrap();
+        assert_eq!(data.layout(name).models.len(), block.models.len());
+        let drawn = data.town_map(&mut library);
+        for (old, new) in data.automap.iter().zip(&drawn) {
+            if (1..=25).contains(old) {
+                stored += 1;
+                agree += usize::from(old == new);
+            }
+        }
+    }
+    assert!(agree * 10 > stored * 7, "the town maps agree on {agree} of {stored} building pixels");
+
+    // A copy of a tavern cell, changed: its tavern moved and turned, a well and a lamp added, a tree planted.
+    let original = "TVRNAL01.RMB";
+    let mut data = library.rmb_data(original).unwrap();
+    let tavern =
+        data.buildings.iter().position(|building| building.data.building_type == 15).expect("a tavern");
+    let before = data.layout("TEST.RMB").buildings[tavern].models.clone();
+    let start = data.part_position(RmbPart::Building(tavern)).unwrap();
+    data.move_part(RmbPart::Building(tavern), glam::Vec3::new(4.0, 0.0, -2.0));
+    data.turn_part(RmbPart::Building(tavern), 90.0, start);
+    let well = data.add_model(41713, glam::Vec3::new(50.0, 0.0, 50.0), glam::Vec3::ZERO, None).unwrap();
+    data.add_flat(TextureKey::new(210, 0), glam::Vec3::new(52.0, 0.0, 50.0), 0, 0).unwrap();
+    data.set_tree(3, Some(5));
+    data.automap = data.town_map(&mut library);
+    assert!(!data.has_shared_record_offsets());
+    assert_eq!(data.layout("TEST.RMB").buildings[tavern].models.len(), before.len());
+
+    let mut project = Project::default();
+    let cell_id = project.add_outdoor_cell("My tavern", Some(original.to_string()), data.clone());
+    let block_name = project.outdoor_cell(cell_id).unwrap().block_name();
+    assert!(block_name.starts_with("DDM") && block_name.ends_with(".RMB") && block_name.len() == 12);
+
+    // It is saved and read back whole.
+    let text = project.to_file_text();
+    let read = Project::from_file_text(&text).unwrap();
+    assert_eq!(read.outdoor_cell(cell_id).unwrap().data, data);
+
+    // Registered, it reads as Daggerfall's cells do.
+    register_project_cells(&project, &mut library);
+    let block = library.rmb_block(&block_name).unwrap();
+    assert_eq!(block.buildings.len(), data.buildings.len());
+    assert!(matches!(well, RmbPart::Model(_)));
+
+    // A settlement of it, at a free spot, exports the cell as a block file.
+    let locations = library.locations();
+    let world = library.world_map().unwrap();
+    let home = locations.iter().find(|location| location.name == "Daggerfall").unwrap().map_pixel;
+    let free = (-20..=20)
+        .flat_map(|dx| (-20..=20).map(move |dy| MapPixel::new(home.x + dx, home.y + dy)))
+        .find(|&pixel| world.region_at(pixel).is_some() && world.locations_at(pixel).next().is_none())
+        .expect("a free spot nearby");
+    let settlement_id = project.add_empty_settlement("Tavernton");
+    {
+        let settlement = project.settlement_mut(settlement_id).unwrap();
+        settlement.cells[0] = SettlementCell { block_name: block_name.clone(), cell: Some(cell_id) };
+        settlement.location.map_pixel = Some(free);
+    }
+    let check = check_settlements(&project, &mut library).remove(0);
+    assert!(check.is_ready(), "{:?}", check.problems);
+    let mod_files =
+        build_mod(&project, &mut library, &ModDetails::default(), "Cells", &[settlement_id], false).unwrap();
+    let path = format!("WorldData/{block_name}.json");
+    let file = mod_files.files.iter().find(|file| file.path == path).expect("the cell's block file");
+    let json: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+    assert_eq!(json["Type"], "Rmb");
+    assert_eq!(json["Name"], block_name.as_str());
+    let header = &json["RmbBlock"]["FldHeader"];
+    assert_eq!(header["GroundData"].as_object().unwrap().len(), 3);
+    assert_eq!(header["GroundData"]["GroundTiles"].as_array().unwrap().len(), 256);
+    assert_eq!(header["GroundData"]["GroundScenery"][3]["TextureRecord"], 5);
+    assert_eq!(header["AutoMapData"].as_array().unwrap().len(), 4096);
+    assert_eq!(header["BuildingDataList"].as_array().unwrap().len(), data.buildings.len());
+    assert_eq!(header["BuildingDataList"][tavern]["BuildingType"], "Tavern");
+    let sub_records = json["RmbBlock"]["SubRecords"].as_array().unwrap();
+    assert_eq!(sub_records.len(), data.buildings.len());
+    assert_eq!(sub_records[tavern]["XPos"], data.buildings[tavern].x);
+    assert_eq!(sub_records[tavern]["YRotation"], data.buildings[tavern].rotation);
+    assert_eq!(
+        sub_records[tavern]["Interior"]["Header"]["Num3dObjectRecords"],
+        data.buildings[tavern].interior.models.len()
+    );
+    assert_eq!(json["RmbBlock"]["Misc3dObjectRecords"].as_array().unwrap().len(), data.models.len());
+    assert_eq!(json["RmbBlock"]["MiscFlatObjectRecords"].as_array().unwrap().len(), data.flats.len());
+    // The settlement's file names the cell, and lists its tavern.
+    let location_path = format!("WorldData/locationnew-Tavernton-{}.json", world.region_at(free).unwrap());
+    let location = mod_files.files.iter().find(|file| file.path == location_path).expect("the location");
+    let location: serde_json::Value = serde_json::from_str(&location.contents).unwrap();
+    assert_eq!(location["Exterior"]["ExteriorData"]["BlockNames"][0], block_name.as_str());
+
+    // A cell made from nothing is plain ground.
+    let empty = RmbData::empty();
+    assert!(empty.buildings.is_empty() && empty.scenery.iter().all(|&record| record == -1));
+
+    // Tested on its own, the test carries the cell's block file.
+    let plan = playtest::outdoor_cell(&block_name, 231, glam::Vec2::new(50.0, 50.0), &mut library).unwrap();
+    assert!(plan.world_data.iter().any(|(name, _)| *name == format!("{block_name}.json")));
+
+    // Deleting the cell empties the squares using it.
+    project.stop_using_outdoor_cell(cell_id);
+    assert!(project.settlement(settlement_id).unwrap().cells[0].is_empty());
+}
+
+#[test]
+fn makes_buildings_and_builds_their_insides() {
+    use daggerfall_dungeon_maker::arena2::{
+        DoorKind, MapPixel, RmbData, RmbPart, TextureKey, PROP_OBJECT_TYPE,
+    };
+    use daggerfall_dungeon_maker::building_inside::{inside_scene, outside_in_inside_space, InsidePart};
+    use daggerfall_dungeon_maker::buildings::{
+        arrival_exit, interior_exits, landing_markers, outside_doors, HOUSE_2, INTERIOR_DOOR_MODELS,
+    };
+    use daggerfall_dungeon_maker::export::build_mod;
+    use daggerfall_dungeon_maker::export::settlements::check_settlements;
+    use daggerfall_dungeon_maker::outdoor_cell::register_project_cells;
+    use daggerfall_dungeon_maker::project::{ModDetails, Project, SettlementCell};
+    use glam::Vec3;
+
+    let Some(mut library) = open_library() else { return };
+
+    // A tavern's model with its front door, from one of Daggerfall's cells.
+    let original = "TVRNAL01.RMB";
+    let daggerfall = library.rmb_data(original).unwrap();
+    let tavern = daggerfall.buildings.iter().position(|building| building.data.building_type == 15).unwrap();
+    let block = library.rmb_block(original).unwrap();
+    let door = outside_doors(&block, tavern, &mut library)
+        .into_iter()
+        .find(|door| door.kind == DoorKind::Building)
+        .expect("a door into the tavern");
+    let door_model = block.models[door.model].model_id;
+
+    // Placed loose in a cell of plain ground, with a lamp by it, it is made a building.
+    let mut data = RmbData::empty();
+    let spot = Vec3::new(40.0, 0.0, 40.0);
+    let model = data.add_model(door_model, spot, Vec3::new(0.0, 90.0, 0.0), None).unwrap();
+    let lamp = data.add_flat(TextureKey::new(210, 0), spot + Vec3::new(3.0, 0.0, 0.0), 0, 0).unwrap();
+    let lamp_before = data.layout("TEST.RMB").flats[0].base_position;
+    let building = data.make_building(&[model, lamp]).unwrap();
+    assert_eq!(building, RmbPart::Building(0));
+    assert!(data.models.is_empty() && data.flats.is_empty());
+    assert_eq!(data.buildings[0].data.building_type, HOUSE_2);
+    assert!(data.buildings[0].interior.models.is_empty());
+    assert!(!data.has_shared_record_offsets());
+
+    // It stands where the model stood, its door still a door into it.
+    let block = data.layout("TEST.RMB");
+    assert!(!block.buildings[0].has_interior());
+    let outside = &block.models[block.buildings[0].models.start];
+    assert_eq!(outside.model_id, door_model);
+    assert!(outside.position.distance(spot) < 0.05, "{} against {spot}", outside.position);
+    assert!(
+        (outside.rotation_degrees.y.rem_euclid(360.0) - 90.0).abs() < 0.1,
+        "{}",
+        outside.rotation_degrees
+    );
+    assert!(block.flats[0].base_position.distance(lamp_before) < 0.05);
+    let doors = outside_doors(&block, 0, &mut library);
+    let entrance = doors.iter().find(|door| door.kind == DoorKind::Building).expect("a way in");
+    assert_eq!(outside_in_inside_space(&block, 0, &mut library).objects.len(), 1);
+
+    // The tavern's own inside, copied in, fits it: walking in lands by an enter marker, in front of an exit.
+    data.set_inside(0, daggerfall.buildings[tavern].interior.clone()).unwrap();
+    assert!(!data.has_shared_record_offsets());
+    let inside = data.buildings[0].interior.clone();
+    let (scene, parts) = inside_scene(&inside, &mut library);
+    assert_eq!(scene.objects.len(), parts.len());
+    let exits = interior_exits(&scene, &mut library);
+    let markers = landing_markers(&inside.to_interior());
+    assert!(!exits.is_empty() && !markers.is_empty());
+    assert!(arrival_exit(entrance.center(), &markers, &exits).is_some());
+
+    // Things added inside stand where asked, and the inside door is a door.
+    let floor = markers[0];
+    let chair = inside.models.iter().find(|model| model.object_type == PROP_OBJECT_TYPE).unwrap().model_id;
+    let chair_bottom = library.model(chair).unwrap().bounds_min.y;
+    let added =
+        data.add_inside_model(0, chair, floor + Vec3::new(1.0, 0.0, 0.0), 45.0, chair_bottom).unwrap();
+    let door_id = INTERIOR_DOOR_MODELS.start;
+    let added_door = data.add_inside_model(0, door_id, floor + Vec3::new(-2.0, 0.0, 0.0), 0.0, 0.0).unwrap();
+    let marker = data.add_inside_flat(0, TextureKey::new(199, 8), floor + Vec3::new(0.0, 0.0, 1.0)).unwrap();
+    let person = data.add_inside_flat(0, TextureKey::new(182, 0), floor + Vec3::new(0.0, 0.0, -1.0)).unwrap();
+    assert!(matches!(added, InsidePart::Model(_)) && matches!(added_door, InsidePart::Door(_)));
+    assert!(matches!(marker, InsidePart::Flat(_)) && matches!(person, InsidePart::Person(_)));
+    assert!(!data.has_shared_record_offsets());
+    let (scene, parts) = inside_scene(&data.buildings[0].interior, &mut library);
+    let chair_object = parts.iter().position(|part| *part == added).unwrap();
+    assert!(scene.objects[chair_object].position.distance(floor + Vec3::new(1.0, 0.0, 0.0)) < 0.05);
+    assert_eq!(landing_markers(&data.buildings[0].interior.to_interior()).len(), markers.len() + 1);
+
+    // In a project, the cell reads back as Daggerfall's do, the building with its inside.
+    let mut project = Project::default();
+    let cell_id = project.add_outdoor_cell("My house", None, data.clone());
+    let block_name = project.outdoor_cell(cell_id).unwrap().block_name();
+    let read = Project::from_file_text(&project.to_file_text()).unwrap();
+    assert_eq!(read.outdoor_cell(cell_id).unwrap().data, data);
+    register_project_cells(&project, &mut library);
+    let registered = library.rmb_block(&block_name).unwrap();
+    assert!(registered.buildings[0].has_interior());
+    assert_eq!(registered.buildings[0].interior.people.len(), inside.people.len() + 1);
+
+    // A settlement of it exports the building with its inside.
+    let locations = library.locations();
+    let world = library.world_map().unwrap();
+    let home = locations.iter().find(|location| location.name == "Daggerfall").unwrap().map_pixel;
+    let free = (-20..=20)
+        .flat_map(|dx| (-20..=20).map(move |dy| MapPixel::new(home.x + dx, home.y + dy)))
+        .find(|&pixel| world.region_at(pixel).is_some() && world.locations_at(pixel).next().is_none())
+        .expect("a free spot nearby");
+    let settlement_id = project.add_empty_settlement("Houseton");
+    {
+        let settlement = project.settlement_mut(settlement_id).unwrap();
+        settlement.cells[0] = SettlementCell { block_name: block_name.clone(), cell: Some(cell_id) };
+        settlement.location.map_pixel = Some(free);
+    }
+    let check = check_settlements(&project, &mut library).remove(0);
+    assert!(check.is_ready(), "{:?}", check.problems);
+    let mod_files =
+        build_mod(&project, &mut library, &ModDetails::default(), "Houses", &[settlement_id], false).unwrap();
+    let path = format!("WorldData/{block_name}.json");
+    let file = mod_files.files.iter().find(|file| file.path == path).expect("the cell's block file");
+    let json: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+    let interior = &json["RmbBlock"]["SubRecords"][0]["Interior"];
+    assert_eq!(interior["Header"]["Num3dObjectRecords"], data.buildings[0].interior.models.len());
+    assert_eq!(json["RmbBlock"]["FldHeader"]["BuildingDataList"][0]["BuildingType"], "House2");
+}
+
+#[test]
+fn snaps_inside_pieces_and_exits_where_daggerfall_puts_them() {
+    use daggerfall_dungeon_maker::arena2::DoorKind;
+    use daggerfall_dungeon_maker::building_inside::{entrance_face, exit_placement, model_exits};
+    use daggerfall_dungeon_maker::buildings::{
+        interior_exits, interior_layout, outside_doors, INTERIOR_DOOR_MODELS,
+    };
+    use daggerfall_dungeon_maker::connectors::{find_snap, DoorSlots};
+    use daggerfall_dungeon_maker::scene::SceneObjectKind;
+    use glam::Vec3;
+    let Some(mut library) = open_library() else { return };
+
+    // Wherever one of Daggerfall's insides has an exit just inside a door into
+    // the building, standing the exit's model as `exit_placement` does puts it
+    // back where Daggerfall has it.
+    let (mut pairs, mut matched, mut missed) = (0, 0, Vec::new());
+    let mut door_slots = DoorSlots::default();
+    let names = library.rmb_block_names();
+    for name in &names {
+        let block = library.rmb_block(name).unwrap();
+        for record in 0..block.buildings.len() {
+            if !block.buildings[record].has_interior() {
+                continue;
+            }
+            let scene = interior_layout(&block, record, &mut library).scene;
+            door_slots.learn_doors(&scene, &mut library, |model_id| INTERIOR_DOOR_MODELS.contains(&model_id));
+            let exits = interior_exits(&scene, &mut library);
+            for door in outside_doors(&block, record, &mut library) {
+                if door.kind != DoorKind::Building {
+                    continue;
+                }
+                let Some(exit) = exits.iter().find(|exit| exit.center().distance(door.center()) < 0.5) else {
+                    continue;
+                };
+                let object = &scene.objects[exit.object];
+                let SceneObjectKind::Model { model_id, .. } = object.kind else { continue };
+                let (Some(entrance), Some(mesh)) =
+                    (entrance_face(&block, &door, &mut library), library.model(model_id))
+                else {
+                    continue;
+                };
+                let middle = (exit.minimum + exit.maximum) * 0.5;
+                let Some(own) = model_exits(&mesh).into_iter().find(|own| own.center.distance(middle) < 1e-3)
+                else {
+                    continue;
+                };
+                pairs += 1;
+                let (position, yaw) = exit_placement(&own, &entrance);
+                let turn = (yaw - object.rotation_degrees.y).rem_euclid(360.0);
+                // Daggerfall's exits stand up to 5 cm lower than their doors.
+                if position.distance(object.position) < 0.06 && (turn < 0.5 || turn > 359.5) {
+                    matched += 1;
+                } else if missed.len() < 5 {
+                    missed.push(format!(
+                        "{name} #{record}: {position:.2} {yaw:.0}° against {:.2}",
+                        object.position
+                    ));
+                }
+            }
+        }
+    }
+    println!("{matched} of {pairs} rooms with an exit by a door stand as exit_placement stands them; missed {missed:?}");
+    assert!(pairs > 8000);
+    // The rest stand a little along the wall from their door, or further in.
+    assert!(matched * 100 > pairs * 90, "{matched} of {pairs}");
+    println!("doorways learned for {} pieces", door_slots.piece_count());
+    assert!(door_slots.piece_count() > 100);
+
+    // An inside door moved a little out of its doorway snaps back into it,
+    // and a piece whose opening meets a neighbour's back onto it.
+    let (mut doors, mut doors_back, mut pieces, mut pieces_back) = (0, 0, 0, 0);
+    let mut cache = std::collections::HashMap::new();
+    for name in names.iter().step_by(20) {
+        let block = library.rmb_block(name).unwrap();
+        for record in 0..block.buildings.len() {
+            if !block.buildings[record].has_interior() {
+                continue;
+            }
+            let layout = interior_layout(&block, record, &mut library);
+            let scene = &layout.scene;
+            let pieces_of = |index: usize| !layout.props.contains(&index);
+            // Each piece's openings, where they stand.
+            let mut openings = Vec::new();
+            for (index, object) in scene.objects.iter().enumerate().filter(|(index, _)| pieces_of(*index)) {
+                let SceneObjectKind::Model { model_id, .. } = object.kind else { continue };
+                let faces = daggerfall_dungeon_maker::connectors::cached_open_faces(
+                    model_id,
+                    &mut library,
+                    &mut cache,
+                );
+                openings.extend(
+                    faces
+                        .iter()
+                        .filter(|face| !face.is_plug)
+                        .map(|face| (index, face.transformed(object.rotation(), object.position))),
+                );
+            }
+            for (index, object) in scene.objects.iter().enumerate().filter(|(index, _)| pieces_of(*index)) {
+                let SceneObjectKind::Model { model_id, .. } = object.kind else { continue };
+                let is_door = INTERIOR_DOOR_MODELS.contains(&model_id);
+                let meets = openings.iter().filter(|(owner, _)| *owner == index).any(|(_, face)| {
+                    openings.iter().any(|(other, neighbour)| {
+                        *other != index
+                            && face.center.distance(neighbour.center) < 0.1
+                            && face.normal.dot(neighbour.normal) < -0.99
+                    })
+                });
+                if !is_door && !meets {
+                    continue;
+                }
+                let mut moved = object.clone();
+                moved.position += Vec3::new(0.6, if is_door { 0.0 } else { 0.3 }, -0.4);
+                let others = |other: usize| other != index && pieces_of(other);
+                let snap = find_snap(&moved, &scene.objects, others, &door_slots, &mut library, &mut cache);
+                match is_door {
+                    true => {
+                        // Where the door's middle goes: hinged either way, and
+                        // on either face of the wall (0.15 m thick), it fills the doorway.
+                        let middle = library.model(model_id).unwrap().bounds_center();
+                        let back = snap.is_some_and(|snap| {
+                            let turn = snap.rotation.unwrap_or(moved.rotation());
+                            (snap.position + turn * middle)
+                                .distance(object.position + object.rotation() * middle)
+                                < 0.2
+                        });
+                        doors += 1;
+                        doors_back += usize::from(back);
+                    }
+                    false => {
+                        // Flush against the opening, floors level: a little
+                        // along it where the opening is wider than the piece's.
+                        let back = snap.is_some_and(|snap| {
+                            let moved_by = snap.position - object.position;
+                            let normal = snap.face.normal;
+                            let along = moved_by - normal * moved_by.dot(normal);
+                            moved_by.y.abs() < 0.05
+                                && moved_by.dot(normal).abs() < 0.05
+                                && along.length() < 0.5
+                        });
+                        pieces += 1;
+                        pieces_back += usize::from(back);
+                    }
+                }
+            }
+        }
+    }
+    println!("snapped back: {doors_back} of {doors} inside doors, {pieces_back} of {pieces} pieces meeting a neighbour");
+    assert!(doors_back * 10 > doors * 9, "inside doors snap back into their doorways");
+    assert!(pieces_back * 20 > pieces * 19, "pieces snap back onto their neighbours");
+}
+
+/// The folder of Daggerfall Unity mods pointed to by `DAGGERFALL_UNITY_MODS`, if set.
+fn mods_folder() -> Option<PathBuf> {
+    std::env::var_os("DAGGERFALL_UNITY_MODS").map(PathBuf::from).filter(|folder| folder.is_dir())
+}
+
+#[test]
+fn reads_and_imports_daggerfall_unity_mods() {
+    use daggerfall_dungeon_maker::custom_models::CustomModelLibrary;
+    use daggerfall_dungeon_maker::dfmod::import::{import, ImportChoice, ImportTargets};
+    use daggerfall_dungeon_maker::dfmod::ModArchive;
+    use daggerfall_dungeon_maker::imported_images::ImportedImages;
+    use daggerfall_dungeon_maker::project::{Project, ProjectEntry};
+
+    let (Some(mut library), Some(mods)) = (open_library(), mods_folder()) else { return };
+    let scratch = std::env::temp_dir().join(format!("ddm-mod-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    for file in std::fs::read_dir(&mods).unwrap().flatten() {
+        let path = file.path();
+        if path.extension().is_none_or(|extension| extension != "dfmod") {
+            continue;
+        }
+        let archive = match ModArchive::open(&path) {
+            Ok(archive) => archive,
+            Err(error) => panic!("{}: {error}", path.display()),
+        };
+        let contents = archive.read();
+        println!(
+            "{}: '{}' {} dungeon cells, {} outdoor cells, {} buildings, {} locations, {} models, {} images, {} problems {:?}",
+            path.file_name().unwrap().to_string_lossy(),
+            archive.title,
+            contents.dungeon_cells.len(),
+            contents.outdoor_cells.len(),
+            contents.buildings.len(),
+            contents.locations.len(),
+            contents.models.len(),
+            contents.images.len(),
+            contents.problems.len(),
+            contents.problems.iter().take(3).collect::<Vec<_>>()
+        );
+    }
+
+    // A dungeon mod brought in whole.
+    let path = mods.join("dungeons of daggerfall.dfmod");
+    if !path.is_file() {
+        return;
+    }
+    let archive = ModArchive::open(&path).unwrap();
+    let contents = archive.read();
+    let (mut models, _) = CustomModelLibrary::open(scratch.join("models"));
+    let (mut images, _) = ImportedImages::open(scratch.join("images"));
+    let mut project = Project::default();
+    let choice = ImportChoice::everything(&contents);
+    let report = import(
+        &archive,
+        &contents,
+        &choice,
+        &[],
+        ImportTargets {
+            project: &mut project,
+            library: &mut library,
+            models: &mut models,
+            images: &mut images,
+        },
+    );
+    println!(
+        "imported {}; problems {:?}; notes {:?}",
+        report.summary(),
+        report.problems,
+        &report.notes[..report.notes.len().min(5)]
+    );
+    // This mod has two empty block files and a model without a mesh.
+    assert!(
+        report.problems.iter().all(|problem| problem.contains("is empty") || problem.contains("has no mesh")),
+        "{:?}",
+        report.problems
+    );
+    assert_eq!(report.dungeon_cells, contents.dungeon_cells.len() - 1);
+    assert_eq!(report.models.len(), contents.models.len() - 1);
+    assert!(report.dungeons > 0);
+    // The dungeons are built with the cells brought in, which use the models brought in.
+    let imported_models: Vec<u32> = report.models.iter().map(|model| model.id).collect();
+    let dungeon = project
+        .dungeons()
+        .into_iter()
+        .find(|dungeon| dungeon.rooms.iter().any(|room| room.room.is_some()))
+        .expect("a dungeon of the mod's cells");
+    let room = project.room(dungeon.rooms.iter().find_map(|room| room.room).unwrap()).unwrap();
+    println!("{} uses {} with {} objects", dungeon.name, room.name, room.objects.len());
+    assert!(project
+        .find(report.folder.unwrap())
+        .is_some_and(|entry| matches!(entry, ProjectEntry::Folder(_))));
+    let uses_imported = project.dungeons().iter().flat_map(|dungeon| &dungeon.rooms).filter_map(|placement| project.room(placement.room?)).any(|room| {
+        room.objects.iter().any(|object| matches!(object.kind, daggerfall_dungeon_maker::scene::SceneObjectKind::Model { model_id, .. } if imported_models.contains(&model_id)))
+    });
+    assert!(uses_imported, "the mod's cells use its models");
+    // The project, with all that, saves and reads back.
+    let text = project.to_file_text();
+    assert!(Project::from_file_text(&text).is_ok());
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn brings_in_the_models_a_mod_uses_only_from_mods_imported_before() {
+    use daggerfall_dungeon_maker::custom_models::CustomModelLibrary;
+    use daggerfall_dungeon_maker::dfmod::borrowed::{find_models, imported_mods};
+    use daggerfall_dungeon_maker::dfmod::import::{import, ImportChoice, ImportTargets, ModNeeds};
+    use daggerfall_dungeon_maker::dfmod::ModArchive;
+    use daggerfall_dungeon_maker::imported_images::ImportedImages;
+    use daggerfall_dungeon_maker::project::Project;
+
+    let (Some(mut library), Some(mods)) = (open_library(), mods_folder()) else { return };
+    let path = mods.join("dungeons of daggerfall.dfmod");
+    let pack_path = mods.join("rmb resource pack.dfmod");
+    if !path.is_file() || !pack_path.is_file() {
+        return;
+    }
+    let scratch = std::env::temp_dir().join(format!("ddm-mod-import-3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let archive = ModArchive::open(&path).unwrap();
+    let contents = archive.read();
+    let needs = ModNeeds::of(&archive, &contents);
+    // Its ruins stand on hills of RMB Resource Pack, which it does not carry.
+    let elsewhere = needs.models_from_elsewhere(&contents, |id| library.has_daggerfall_model(id));
+    assert!(elsewhere.contains(&52339) && !elsewhere.contains(&864034), "{elsewhere:?}");
+    let (mut models, _) = CustomModelLibrary::open(scratch.join("models"));
+    let (mut images, _) = ImportedImages::open(scratch.join("images"));
+    // Its Dwemer ruin alone.
+    let mut dwemer = ImportChoice::everything(&contents);
+    dwemer.models.fill(false);
+    dwemer.images.fill(false);
+    dwemer.dungeon_cells.fill(false);
+    dwemer.locations.fill(false);
+    for (cell, flag) in contents.outdoor_cells.iter().zip(dwemer.outdoor_cells.iter_mut()) {
+        *flag = cell.name == "DWEMER00.RMB";
+    }
+
+    // RMB Resource Pack not imported: the hills are only said to be in it, and stay out.
+    let found = find_models(&mods, &path, &imported_mods(models.models()), &elsewhere);
+    println!(
+        "found {:?}; not imported {:?}; missing {:?}",
+        found.found.iter().map(|model| model.id).collect::<Vec<_>>(),
+        found.not_imported.iter().map(|model| model.id).collect::<Vec<_>>(),
+        found.missing
+    );
+    assert!(found.found.is_empty(), "{:?}", found.found);
+    let hill = found.not_imported.iter().find(|model| model.id == 52339).expect("the hill is found");
+    assert_eq!(hill.mod_title, "RMB Resource Pack");
+    assert!(found.not_imported.iter().all(|model| model.mod_path != path));
+    let mut project = Project::default();
+    let choice = dwemer.clone().with_needs(&contents, &needs, &found.found);
+    let targets = ImportTargets {
+        project: &mut project,
+        library: &mut library,
+        models: &mut models,
+        images: &mut images,
+    };
+    let report = import(&archive, &contents, &choice, &found.found, targets);
+    println!("{}; {:?}", report.summary(), report.problems);
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.borrowed_models, 0);
+    assert!(report
+        .models
+        .iter()
+        .all(|model| model.from_mod_import && !model.name.contains("RMB Resource Pack")));
+    let cell = project.outdoor_cells().into_iter().find(|cell| cell.name == "DWEMER00").expect("the cell");
+    assert!(cell.data.model_ids().contains(&52339), "the hill stays out");
+
+    // The hill imported from RMB Resource Pack, the mod counts as imported.
+    let pack = ModArchive::open(&pack_path).unwrap();
+    let pack_contents = pack.read();
+    let mut hill_only = ImportChoice::everything(&pack_contents);
+    for flags in [
+        &mut hill_only.dungeon_cells,
+        &mut hill_only.outdoor_cells,
+        &mut hill_only.buildings,
+        &mut hill_only.locations,
+        &mut hill_only.images,
+    ] {
+        flags.fill(false);
+    }
+    for (model, flag) in pack_contents.models.iter().zip(hill_only.models.iter_mut()) {
+        *flag = model.id == 52339;
+    }
+    let mut project = Project::default();
+    let targets = ImportTargets {
+        project: &mut project,
+        library: &mut library,
+        models: &mut models,
+        images: &mut images,
+    };
+    let report = import(&pack, &pack_contents, &hill_only, &[], targets);
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let [imported_hill] = report.models.as_slice() else { panic!("{}", report.summary()) };
+    assert!(imported_hill.from_mod_import);
+    let imported_hill = imported_hill.id;
+    assert!(imported_mods(models.models()).contains(&pack.path));
+
+    // Now the ruin's other hills come from it too, and the hill imported is used again.
+    let found = find_models(&mods, &path, &imported_mods(models.models()), &elsewhere);
+    let hill = found.found.iter().find(|model| model.id == 52339).expect("the hill is found");
+    assert_eq!(hill.mod_title, "RMB Resource Pack");
+    assert!(found.not_imported.iter().all(|model| model.mod_title != "RMB Resource Pack"));
+    let mut project = Project::default();
+    let choice = dwemer.with_needs(&contents, &needs, &found.found);
+    let targets = ImportTargets {
+        project: &mut project,
+        library: &mut library,
+        models: &mut models,
+        images: &mut images,
+    };
+    let report = import(&archive, &contents, &choice, &found.found, targets);
+    println!("{}; {:?}", report.summary(), report.problems);
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.borrowed_models, 4, "{}", report.summary());
+    let made: Vec<_> =
+        report.models.iter().filter(|model| model.name.ends_with("(RMB Resource Pack)")).collect();
+    assert_eq!(made.len(), 3, "the hill imported before is used again");
+    assert!(made.iter().all(|model| !model.from_mod_import), "brought in for another mod's cells");
+    let cell = project.outdoor_cells().into_iter().find(|cell| cell.name == "DWEMER00").expect("the cell");
+    let used = cell.data.model_ids();
+    assert!(used.contains(&imported_hill) && !used.contains(&52339), "the cell uses the imported hill");
+    let bounds = &models.get(imported_hill).unwrap().mesh;
+    assert!(bounds.bounds_max.y - bounds.bounds_min.y > 40.0, "a hill over 40 m high");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn imports_replaced_buildings_and_this_editors_own_mods() {
+    use daggerfall_dungeon_maker::custom_models::CustomModelLibrary;
+    use daggerfall_dungeon_maker::dfmod::import::{import, ImportChoice, ImportTargets};
+    use daggerfall_dungeon_maker::dfmod::ModArchive;
+    use daggerfall_dungeon_maker::imported_images::ImportedImages;
+    use daggerfall_dungeon_maker::project::Project;
+
+    let (Some(mut library), Some(mods)) = (open_library(), mods_folder()) else { return };
+    let scratch = std::env::temp_dir().join(format!("ddm-mod-import-2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let (mut models, _) = CustomModelLibrary::open(scratch.join("models"));
+    let (mut images, _) = ImportedImages::open(scratch.join("images"));
+
+    // Replaced buildings come in as copies of Daggerfall's blocks with those buildings replaced.
+    let path = mods.join("taverns redone.dfmod");
+    if path.is_file() {
+        let archive = ModArchive::open(&path).unwrap();
+        let contents = archive.read();
+        let mut project = Project::default();
+        let report = import(
+            &archive,
+            &contents,
+            &ImportChoice::everything(&contents),
+            &[],
+            ImportTargets {
+                project: &mut project,
+                library: &mut library,
+                models: &mut models,
+                images: &mut images,
+            },
+        );
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        let blocks: std::collections::BTreeSet<&str> =
+            contents.buildings.iter().map(|building| building.block.as_str()).collect();
+        assert_eq!(report.outdoor_cells, blocks.len());
+        // One of them differs from Daggerfall's block where the building was replaced.
+        let building = &contents.buildings[0];
+        let original = library.rmb_data(&building.block).unwrap();
+        let cell = project
+            .outdoor_cells()
+            .into_iter()
+            .find(|cell| cell.based_on.as_deref() == Some(building.block.as_str()))
+            .unwrap();
+        assert_eq!(cell.data.buildings.len(), original.buildings.len());
+        assert_ne!(cell.data.buildings[building.record], original.buildings[building.record]);
+        println!("{}: {}", archive.title, report.summary());
+    }
+
+    // This editor's own export reads back: its cell, its dungeon where it was placed, its model.
+    let path = mods.join("test.dfmod");
+    if path.is_file() {
+        let archive = ModArchive::open(&path).unwrap();
+        let contents = archive.read();
+        let mut project = Project::default();
+        let report = import(
+            &archive,
+            &contents,
+            &ImportChoice::everything(&contents),
+            &[],
+            ImportTargets {
+                project: &mut project,
+                library: &mut library,
+                models: &mut models,
+                images: &mut images,
+            },
+        );
+        println!("{}: {}; {:?}", archive.title, report.summary(), report.problems);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!((report.dungeon_cells, report.dungeons, report.models.len()), (1, 1, 1));
+        let dungeon = &project.dungeons()[0];
+        assert!(dungeon.rooms.iter().any(|placement| placement.room.is_some()));
+        assert!(dungeon.location.map_pixel.is_some());
+        assert!(!report.models[0].mesh.submeshes.is_empty());
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
 }

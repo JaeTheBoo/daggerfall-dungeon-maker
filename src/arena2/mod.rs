@@ -28,7 +28,9 @@ mod text;
 mod texture;
 mod world;
 
-pub use blocks::{unity_fix_description, RdbAction, RdbBlock, RdbObject, RdbObjectKind};
+pub use blocks::{
+    unity_fix_description, RdbAction, RdbBlock, RdbFlat, RdbLight, RdbModel, RdbObject, RdbObjectKind,
+};
 pub use error::{Arena2Error, Arena2Result};
 pub use factions::{
     faction_kind_name, faction_race_name, guild_group_name, ruler_title_name, social_group_name, Faction,
@@ -39,12 +41,14 @@ pub use hmi::{parse_hmi, MidiEvent, MidiSong};
 pub use library::{Arena2Library, GameReferences};
 pub use maps::{
     building_type_name, rmb_block_kind, ClassicLocation, DungeonBlockPlacement, DungeonDefinition,
-    LocationBuilding, LocationDefinition, LocationExterior, REGION_NAMES, RMB_BLOCK_KINDS,
+    LocationBuilding, LocationDefinition, LocationExterior, StoredPlace, REGION_NAMES, RMB_BLOCK_KINDS,
 };
 pub use mesh::{DoorKind, MeshVertex, ModelMesh, SubMesh};
 pub use rmb::{
-    GroundTile, InteriorDoor, InteriorFlat, InteriorModel, RmbBlock, RmbBuilding, RmbFlat, RmbInterior,
-    RmbModel, AUTOMAP_SIDE, PREVIEW_NATURE_ARCHIVE, RMB_BLOCK_SIDE,
+    parse_rmb_data, tree_position, GroundTile, InteriorDoor, InteriorFlat, InteriorModel, RmbBlock,
+    RmbBuilding, RmbBuildingRecord, RmbData, RmbDoorRecord, RmbFlat, RmbFlatRecord, RmbInterior,
+    RmbLayoutParts, RmbModel, RmbModelRecord, RmbObjects, RmbPart, AUTOMAP_SIDE, PREVIEW_NATURE_ARCHIVE,
+    PROP_OBJECT_TYPE, RMB_BLOCK_SIDE,
 };
 pub use sounds::SoundEffects;
 pub use text::TextRecords;

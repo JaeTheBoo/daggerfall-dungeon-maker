@@ -15,6 +15,9 @@
 //! something on its own also makes the land flat and bare: the script gives
 //! the game a terrain sampler of its own, with every height the same, and
 //! leaves out the trees and rocks that are scattered over the land.
+//! A settlement whose land is shaped has its shape in the plan too: the script
+//! shapes the land with the same terrain sampler an export's script uses
+//! ([`crate::export::land_script`]), on top of whatever land is there.
 //!
 //! Without the argument the script does nothing.
 //!
@@ -110,6 +113,13 @@ public class DungeonMakerTest : MonoBehaviour
             {
                 DaggerfallUnity.Instance.TerrainSampler = new DungeonMakerFlatLand(DaggerfallUnity.Instance.TerrainSampler);
                 DaggerfallUnity.Instance.TerrainNature = new DungeonMakerNoNature();
+            }
+            // A settlement's shaped land, on top of whatever land there is.
+            string land = Value("land");
+            if (land.Length > 0)
+            {
+                DungeonMakerLand.Add(Int("map_x"), Int("map_y"), land);
+                DungeonMakerLand.Install();
             }
             GameObject test = new GameObject("Dungeon Maker test");
             DontDestroyOnLoad(test);
@@ -418,6 +428,12 @@ public class DungeonMakerNoNature : ITerrainNature
 }
 "##;
 
+/// The whole script: [`SCRIPT`], with the class that shapes a settlement's
+/// land, as an export's script does ([`crate::export::land_script`]).
+pub fn script() -> String {
+    format!("{SCRIPT}\n{}", crate::export::land_script::sampler_class("DungeonMakerLand"))
+}
+
 /// The mod's manifest, listing its files where Unity builds them.
 fn manifest() -> String {
     let folder = format!("{MOD_ASSET_ROOT}/{MOD_NAME}");
@@ -454,7 +470,8 @@ pub fn built_mod(
     step: &dyn Fn(String),
 ) -> Result<PathBuf, String> {
     let manifest = manifest();
-    let version = format!("{:016x}", stable_hash(&[SCRIPT, &manifest]));
+    let script = script();
+    let version = format!("{:016x}", stable_hash(&[&script, &manifest]));
     let mod_folder = cache.join(&version).join(MOD_NAME);
     let target = BuildTarget::current();
     let bundle = mod_folder.join(target.name()).join(bundle_name());
@@ -474,7 +491,7 @@ pub fn built_mod(
             .map_err(|error| format!("Could not write '{}': {error}", path.display()))
     };
     write(format!("{MOD_NAME}{MANIFEST_EXTENSION}"), &manifest)?;
-    write(format!("{MOD_NAME}.cs.txt"), SCRIPT)?;
+    write(format!("{MOD_NAME}.cs.txt"), &script)?;
     step("Building the test mod with Unity (only the first time; this takes a minute or two)…".to_string());
     unity::build(
         &BuildRequest {
@@ -533,7 +550,30 @@ mod tests {
 
     #[test]
     fn the_script_reads_the_argument_the_program_passes() {
-        assert!(SCRIPT.contains(&format!("\"{PLAN_ARGUMENT}\"")));
+        assert!(script().contains(&format!("\"{PLAN_ARGUMENT}\"")));
+    }
+
+    #[test]
+    fn the_script_shapes_the_land_the_plan_gives() {
+        let script = script();
+        assert!(script.contains("string land = Value(\"land\");"));
+        assert!(script.contains("DungeonMakerLand.Add(Int(\"map_x\"), Int(\"map_y\"), land);"));
+        assert!(script.contains("public class DungeonMakerLand : TerrainSampler"));
+        // The land is shaped on top of the flat land of a test on its own.
+        let (flat, land) = (
+            script.find("new DungeonMakerFlatLand(").unwrap(),
+            script.find("DungeonMakerLand.Install()").unwrap(),
+        );
+        assert!(flat < land);
+    }
+
+    /// Writes the script to the path in `DDM_TEST_SCRIPT_OUT`, for compiling
+    /// it with other tools: `cargo test sample_test_script -- --ignored`.
+    #[test]
+    #[ignore]
+    fn sample_test_script() {
+        let Some(path) = std::env::var_os("DDM_TEST_SCRIPT_OUT") else { return };
+        std::fs::write(path, script()).unwrap();
     }
 
     #[test]

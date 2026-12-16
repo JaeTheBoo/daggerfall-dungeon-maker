@@ -15,6 +15,10 @@
 //! places doors stand in each piece are also learned from Daggerfall's own
 //! cells ([`DoorSlots`]).
 //!
+//! The pieces of buildings' insides (rooms, walls, stairs) join the same way,
+//! and their inside doors stand in doorways learned from Daggerfall's insides.
+//! [`find_snap`] finds where a piece being placed or moved joins one nearby.
+//!
 //! An opening nothing closes leads out of the dungeon into empty space
 //! ([`unclosed_faces`]): no other piece's opening or door is joined to it,
 //! and looking out through it meets nothing. Some openings of some pieces
@@ -263,6 +267,13 @@ impl DoorSlots {
     /// Learns the doorways of the pieces in `scene`: each door (a slab model)
     /// belongs to the smallest other model whose box holds its middle.
     pub fn learn(&mut self, scene: &Scene, library: &mut Arena2Library) {
+        self.learn_doors(scene, library, |_| true);
+    }
+
+    /// Learns the doorways of the pieces in `scene` as [`Self::learn`] does,
+    /// counting as doors only the slabs whose model `is_door` (in a
+    /// building's inside, its inside doors: other slabs stand there too).
+    pub fn learn_doors(&mut self, scene: &Scene, library: &mut Arena2Library, is_door: impl Fn(u32) -> bool) {
         struct Placed {
             index: usize,
             model_id: u32,
@@ -278,7 +289,7 @@ impl DoorSlots {
             let (min, max) = world_box(object, mesh.bounds_min, mesh.bounds_max);
             placed.push(Placed { index, model_id, min, max, plug: slab_plug(&mesh, size) });
         }
-        for door in placed.iter().filter(|placed| placed.plug.is_some()) {
+        for door in placed.iter().filter(|placed| placed.plug.is_some() && is_door(placed.model_id)) {
             let (Some(plug), door_object) = (door.plug, &scene.objects[door.index]) else { continue };
             let middle = door_object.position + door_object.rotation() * plug.center;
             let container = placed
@@ -569,6 +580,143 @@ pub fn is_on_cell_edge(face: &OpenFace, side: f32) -> bool {
         || (face.normal.x > 0.99 && on(face.center.x, side))
         || (face.normal.z < -0.99 && on(face.center.z, 0.0))
         || (face.normal.z > 0.99 && on(face.center.z, side))
+}
+
+/// How far (world units, beyond the model's own size) a model being placed
+/// may jump to snap onto an open face.
+pub const SNAP_REACH: f32 = 3.0;
+/// Faces whose sizes differ by more than this (as a fraction) do not snap.
+pub const MAX_SNAP_MISMATCH: f32 = 0.6;
+
+/// The open faces of model `model_id`, worked out once and kept in `cache`.
+pub fn cached_open_faces(
+    model_id: u32,
+    library: &mut Arena2Library,
+    cache: &mut HashMap<u32, std::sync::Arc<[OpenFace]>>,
+) -> std::sync::Arc<[OpenFace]> {
+    cache
+        .entry(model_id)
+        .or_insert_with(|| {
+            library.model(model_id).map_or_else(|| Vec::new().into(), |mesh| open_faces(&mesh).into())
+        })
+        .clone()
+}
+
+/// Finds the best open face near `moving` (a model being placed or moved)
+/// to snap it to, among the visible models of `objects` for which `fixed`
+/// is true: an opening facing one of its own, or for a door a doorway (see
+/// [`DoorSlots`]). Faces closest in size win, then the nearest; openings
+/// already joined to another piece are skipped, and for a door those another
+/// door stands in. `None` if nothing is in reach. `cache` keeps each model's
+/// openings between calls.
+pub fn find_snap(
+    moving: &SceneObject,
+    objects: &[SceneObject],
+    fixed: impl Fn(usize) -> bool,
+    door_slots: &DoorSlots,
+    library: &mut Arena2Library,
+    cache: &mut HashMap<u32, std::sync::Arc<[OpenFace]>>,
+) -> Option<Snap> {
+    let SceneObjectKind::Model { model_id, .. } = moving.kind else { return None };
+    let local_faces = cached_open_faces(model_id, library, cache);
+    if local_faces.is_empty() {
+        return None;
+    }
+    let moving_rotation = moving.rotation();
+    let moving_faces: Vec<OpenFace> =
+        local_faces.iter().map(|face| face.transformed(moving_rotation, moving.position)).collect();
+    let size = library.model(model_id).map_or(0.0, |mesh| (mesh.bounds_max - mesh.bounds_min).max_element());
+    let reach = SNAP_REACH + size * 0.5;
+
+    let mut best: Option<Snap> = None;
+    let mut consider = |snap: Snap| {
+        if snap.distance <= reach
+            && snap.mismatch <= MAX_SNAP_MISMATCH
+            && best.is_none_or(|best| snap.score(reach) < best.score(reach))
+        {
+            best = Some(snap);
+        }
+    };
+    let others: Vec<(usize, u32, Vec3, Quat)> = objects
+        .iter()
+        .enumerate()
+        .filter(|(index, object)| object.visible && fixed(*index))
+        .filter_map(|(index, object)| match object.kind {
+            SceneObjectKind::Model { model_id, .. } => {
+                Some((index, model_id, object.position, object.rotation()))
+            }
+            _ => None,
+        })
+        .filter(|(_, _, position, _)| position.distance(moving.position) < reach + 40.0)
+        .collect();
+    // Every face nearby, by owner, to tell which faces something is already joined to.
+    let mut placed_faces: Vec<(usize, OpenFace)> = Vec::new();
+    for &(index, other_id, position, rotation) in &others {
+        let faces = cached_open_faces(other_id, library, cache);
+        placed_faces.extend(faces.iter().map(|face| (index, face.transformed(rotation, position))));
+    }
+    // An opening another piece is joined to takes no other piece, and one a
+    // door stands in no other door; a door still goes between two pieces.
+    let taken = |owner: usize, face: &OpenFace, by_door: bool| {
+        placed_faces
+            .iter()
+            .any(|(other, placed)| *other != owner && placed.is_plug == by_door && occupies(placed, face))
+    };
+    for &(owner, other_id, position, rotation) in &others {
+        let fixed_faces = cached_open_faces(other_id, library, cache);
+        for fixed in fixed_faces.iter().map(|face| face.transformed(rotation, position)) {
+            for face in &moving_faces {
+                if taken(owner, &fixed, face.is_plug) {
+                    continue;
+                }
+                let Some(mismatch) = fit(face, &fixed) else { continue };
+                let offset = match face.is_plug {
+                    true => plug_offset(face, &fixed),
+                    false => match join_offset(face, &fixed) {
+                        Some(offset) => offset,
+                        None => continue,
+                    },
+                };
+                consider(Snap {
+                    position: moving.position + offset,
+                    rotation: None,
+                    face: fixed,
+                    mismatch,
+                    distance: offset.length(),
+                });
+            }
+        }
+        // A door can also stand in a doorway inside the piece, where Daggerfall puts doors.
+        if let Some(plug) = local_faces.iter().find(|face| face.is_plug) {
+            for slot in door_slots.of(other_id) {
+                let slot_rotation = rotation * slot.rotation;
+                let slot_plug = slot.plug.transformed(rotation, position);
+                // A doorway that already has a door in it is taken.
+                if placed_faces
+                    .iter()
+                    .any(|(_, placed)| placed.is_plug && placed.center.distance(slot_plug.center) < 0.3)
+                {
+                    continue;
+                }
+                let mut sizes = [plug.half_size.x, plug.half_size.y];
+                let mut slot_sizes = [slot.plug.half_size.x, slot.plug.half_size.y];
+                sizes.sort_by(f32::total_cmp);
+                slot_sizes.sort_by(f32::total_cmp);
+                let mismatch = ((sizes[0] - slot_sizes[0]).abs() + (sizes[1] - slot_sizes[1]).abs())
+                    / (slot_sizes[0] + slot_sizes[1]).max(0.01);
+                let new_position = slot_plug.center - slot_rotation * plug.center;
+                let current_middle = moving.position + moving_rotation * plug.center;
+                consider(Snap {
+                    position: new_position,
+                    rotation: Some(slot_rotation),
+                    face: slot_plug,
+                    mismatch,
+                    distance: current_middle.distance(slot_plug.center),
+                });
+            }
+        }
+    }
+    best
 }
 
 /// A way to snap an object being placed onto one already placed.

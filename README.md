@@ -98,17 +98,20 @@ inside of a building of an outdoor cell, counting the cell's buildings from 1
 
 ## Using the viewer
 
-* The **project panel** (left) lists everything that can be opened. The
-  toggle at its top chooses **Dungeons** or **Settlements** (see
-  [Settlements](#settlements) below). For dungeons, it lists one kind at a
-  time: **Dungeons** or **Cells**, chosen below the toggle. The **Daggerfall**
-  switch beside them shows or hides the game's own (dungeons grouped by
-  region); below them are the project's own, in their folders. Opening
-  something of the other kind switches to its section. Click a dungeon or
-  double-click a cell to open it; the search box filters the list shown. The
-  section and toggle are remembered between runs.
-* The **+** beside the search box creates an empty dungeon (in Dungeons) or an
-  empty cell (in Cells) named with what is typed, and opens it; Enter in the
+* The **project panel** (left) lists everything that can be opened. At its top,
+  the **Daggerfall's own** switch shows or hides the game's own dungeons,
+  settlements and cells, for both halves of the panel; below it, a toggle
+  chooses **Dungeons** or **Settlements** (see [Settlements](#settlements)
+  below). For dungeons, it lists one kind at a time: **Dungeons** or **Cells**,
+  chosen below the toggle. With the switch on, the game's own are listed first
+  (dungeons grouped by region); below them are the project's own, in their
+  folders. Opening something of the other kind switches to its section. Click a
+  dungeon or settlement, or double-click a cell, to open it; the search box
+  filters the list shown. The section and switch are remembered between runs.
+* The **+** beside the search box creates an empty dungeon (in Dungeons), an
+  empty cell (in Cells), a settlement of one empty square (in Settlements) or
+  an outdoor cell of plain ground (in Settlements > Cells)
+  named with what is typed, and opens it; Enter in the
   search box does the same. It is greyed out until a name is typed, and while
   the name is taken by anything in the project or by one of Daggerfall's own
   dungeons or cells of that kind (hover it to see why). A new dungeon has no
@@ -505,8 +508,10 @@ inside of a building of an outdoor cell, counting the cell's buildings from 1
 ### Settlements
 
 With **Settlements** chosen at the top of the project panel, it lists the
-world above ground, from Daggerfall's own data. These open read-only; making
-settlements and outdoor cells of your own is not supported yet.
+world above ground: Daggerfall's own (with **Daggerfall's own** on), which open
+read-only, and the settlements of your project (see
+[Your own settlements](#your-own-settlements) below) and outdoor cells (see
+[Your own outdoor cells](#your-own-outdoor-cells) below).
 
 * **Settlements** lists every location of the world (all 15 251: cities,
   hamlets, villages, taverns, temples, homes, farms, covens and the dungeons'
@@ -515,6 +520,7 @@ settlements and outdoor cells of your own is not supported yet.
 * **Cells** lists the outdoor cells (RMB blocks) locations are built from, by
   kind (taverns, residences, city walls, guild halls and so on). They can be
   given names of your own, as dungeon cells can. Double-click one to open it.
+  Below them are your own outdoor cells.
 * **Interiors** lists the insides of the outdoor cells' buildings (6 832 of
   them), by building type and then by cell kind: each by its cell and its place
   there, for example "TVRNAL01.RMB, building 2". The search box finds them by
@@ -539,8 +545,11 @@ Tiles marked past the end of the ground textures are the "blend space" Daggerfal
 Unity leaves around walled cities (and a few other cells), where the world's own
 terrain shows: grass, with patches of dirt and stone that depend on the spot.
 They are drawn as the climate's plain ground. Hovering a cell highlights it and
-its outline; double-clicking it opens that cell on its own. **View > Frame
-settlement** (Home) shows it all again.
+its outline; double-clicking it opens that cell in a window of its own, in the
+settlement's climate and season, as a dungeon's cells open from the dungeon
+view (Daggerfall's cells read-only, see [Projects](#projects)). Right-clicking
+a cell gives your own name for it, and **Open on its own** opens it alone in
+the main window. **View > Frame settlement** (Home) shows it all again.
 
 Its properties (right) show its name, region, the region's **ruler** (the
 title of its province's ruler in `FACTION.TXT`, such as "King of Daggerfall")
@@ -556,14 +565,17 @@ cells' own maps in the colours the game gives temples and guild halls, shops,
 taverns and houses; hover it to see what stands where), its buildings by type,
 its **named buildings** by name (click one to select it and point the camera at
 it, double-click to look inside), and its cells (hover to highlight one,
-double-click to open it). The **Climate** list
+double-click to open it in a window of its own). The **Climate** list
 draws it in another climate, to see how it would look there, and the **Season**
 list in summer or winter; these change the view only.
 
 An outdoor cell opened on its own shows its kind, its objects and buildings,
 its town map, your name for it, and **Used in**: every location built with it (click one to
 open it). It is drawn in the woodlands climate, in summer, unless others are
-chosen.
+chosen. It opens in the same editor as your own outdoor cells (see
+[Your own outdoor cells](#your-own-outdoor-cells)), read-only, as Daggerfall's
+dungeon cells open in the cell editor: its parts can be selected and its tools
+are there, but using them offers to make a copy.
 
 The entrance window of a dungeon draws each entrance the same way, in the
 climate of the dungeon's spot on the world map.
@@ -700,14 +712,226 @@ Dungeons are drawn with the wall and floor textures Daggerfall Unity gives them
 where they are (see **View > Dungeon textures**): picked from the dungeon's ids
 and the climate of its spot, with the climate's building doors.
 
+#### Your own settlements
+
+A settlement of your own is made in two ways: typed into the search box in
+**Settlements** and created with **+** (one empty square), or copied from one of
+Daggerfall's: **Make an editable copy** in its properties, **Create a copy** in
+its right-click menu in the panel, or dragging it into your project. A copy
+keeps the original's cells, its list of buildings (so its shops, taverns and
+temples keep their names) and the dungeon under it; it is not placed yet, as the
+original's spot is taken.
+
+It opens like Daggerfall's, drawn as the game would draw it, with
+**Your settlement** at the top of its properties:
+
+* **Name**, **Type** (city, village, tavern, temple…, which decides its icon on
+  the travel map), **Size** (cells from west to east and from south to north,
+  up to 8 each: cells keep their place, new squares are empty), **Port** (its
+  bank sells ships) and **Travel map** (shown from the start).
+* **Map position**: **Map…** opens the world map to choose a free spot, or one
+  of Daggerfall's locations to take the place of; **Remove** takes it off the
+  map. It belongs to the region of its spot.
+* **Dungeon**: the Daggerfall dungeon under it, which its cells' dungeon doors
+  lead into (✖ takes it away). Taking the place of a location with a dungeon
+  keeps that dungeon.
+
+Its cells are Daggerfall's outdoor cells or your own, laid out in the view as
+a dungeon's cells are in the dungeon view:
+
+* Drag a cell from **Settlements > Cells** onto a square of the view to put it
+  there.
+* Drag a cell of the settlement onto another square to move it there; if that
+  square has a cell, the two swap places.
+* **Delete** empties the square under the pointer (or the one hovered in the
+  cell list). Right-clicking a square also offers **Empty this square**, with
+  **Edit this cell…** and **Open on its own**.
+* Double-click a cell (or one in the cell list) to edit it in a window of its
+  own, with every tool of [Your own outdoor cells](#your-own-outdoor-cells).
+  The settlement shows each change as soon as it is finished.
+* One of Daggerfall's cells opens there read-only. Changing it offers to copy
+  it for this settlement (*You cannot edit outdoor cells from Daggerfall*): the
+  copy takes its place in that square, and the window goes on editing the
+  copy.
+
+When a cell brings shops, taverns or other named buildings, the settlement's
+list of buildings gains an entry for each, with a name of its own, as
+Daggerfall Unity hands names out by the list.
+
+#### Shaping the land
+
+The land under a settlement of your own and round it can be raised and
+lowered into hills, banks, hollows and ditches, and so can the land under an
+outdoor cell of your own (its **Land** tool, see
+[Your own outdoor cells](#your-own-outdoor-cells)), which goes with the cell
+into every settlement that uses it. **Land**, under **Your settlement** in a
+settlement's properties, has:
+
+* **⛰ Shape the land**: while it is on, holding the left button in the view
+  shapes the land under the brush, drawn as a ring on the land with the
+  height under its middle by the pointer, instead of moving cells. The right
+  button still turns the view.
+* The brush's tool:
+  * **Raise** and **Lower** raise or lower the land under the brush, most in
+    its middle; holding Shift does the other.
+  * **Smooth** evens out bumps and dips.
+  * **Flatten** brings the land to the height where the stroke began, for
+    flat ground on a slope.
+  * **Set height** brings it to the **Height** chosen, in metres above the
+    town's floor (below it when less than 0).
+  * **Roughen** makes it bumpy.
+* **Size**, how far the brush reaches (3 to 150 metres; `[` and `]` change
+  it too), and **Strength**, how fast it works.
+* **Undo** and **Redo** (Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z, in the view),
+  one step a stroke.
+* **Level the town** puts the land under the town's cells back at its floor;
+  **Flatten everything** takes every change away (when its cells have land of
+  their own, **Take away the town's shaping** takes away the changes made in
+  the settlement, and the cells' land stays).
+
+A settlement stands on its cells' land, shown in its view, with its own shape
+laid on top: where two cells with land of their own meet, the land is the
+average of theirs, and shaping the settlement changes only its own shape (a
+cell's hill levelled in one town is still there in another). A cell's land
+changed in a cell window shows in the settlement when the stroke ends.
+
+The view shows the land of the town's whole map pixel (the square of land
+Daggerfall Unity makes at once, 819.2 metres a side). Its very edge stays as
+the game makes it, to meet the land of the pixels next to it. Buildings, trees
+and the other objects of the cells keep their heights: land raised under a
+building buries it, land lowered leaves it in the air, so shape the land
+round them, or leave it at the town's floor where they stand. The cells'
+ground tiles (roads, grass, dirt) follow the land.
+
+In the game, Daggerfall Unity makes the land under a town flat and blends it
+into its hills round it; the shape is laid on top of that, so round the town
+the game's own hills lie under it. The settlement stands where it would on
+flat land. Only a mod built as a `.dfmod` shapes the land (a script in it
+does), and tests do too (see [Testing in Daggerfall Unity](#testing-in-daggerfall-unity)).
+The shape is saved in the project, as rows of heights in centimetres over the
+part of the land that was changed.
+
+#### Your own outdoor cells
+
+An outdoor cell of your own is made in two ways: typed into the search box in
+**Settlements > Cells** and created with **+** (plain ground, nothing on it),
+or copied from one of Daggerfall's: **Make an editable copy** in its
+properties, **Create a copy** in its right-click menu in the panel, or dragging
+it into your project. A copy keeps everything the game reads of the cell: its
+buildings with their insides, people and doors, its loose models and flats,
+its ground, trees and town map. Each cell of your own goes by a block name made
+from it, such as `DDM00017.RMB`, which settlements, exports and tests know it by
+(its properties show it).
+
+It opens like Daggerfall's, drawn as the game would draw it, in a climate and
+season of your choice, with four tools in its properties:
+
+* **Select and place**: click a building, model or flat to select it (Shift
+  adds to the selection or takes out), drag to move what is selected over the
+  ground, **Q** and **E** (or **R**) turn it a quarter round, **Delete** removes
+  it and **Ctrl+D** copies it. A building moves and turns as one, its inside
+  with it; its flats stay where the turn takes them. The properties of one
+  selected part give its place, height and turn in figures, and a building's
+  type and quality. **Snap moves to** makes moves go in steps (up to a ground
+  tile). The asset palette along the bottom places models, flats and prefabs
+  with a click, as in a dungeon cell (outdoors there are no lights: a lamp is a
+  flat of archive 210, which Daggerfall Unity lights at night). Drag a building
+  from **Settlements > Interiors** in the project panel onto the cell to add
+  it there, with its inside.
+* **Ground**: click or drag to paint the ground's tiles with the tile chosen
+  from the climate's (turned or flipped as ticked); **Land around** leaves a
+  tile to the land around the settlement, as Daggerfall does round walled
+  cities. Right-click a tile to take its look.
+* **Trees**: click or drag to plant the climate's tree, rock or bush chosen,
+  one to a ground tile, or take them away (**No tree**). Right-click a tile to
+  take its tree.
+* **Land**: hold the left button to raise, lower, smooth, flatten or roughen
+  the land under the cell with a brush, as a settlement's land is shaped (see
+  [Shaping the land](#shaping-the-land)), to its very edges; **Flatten
+  everything** takes it all away. The cell's land goes with it into the
+  settlements that use it (where it meets another cell with land of its own,
+  the land is the average of theirs). Its buildings, models and trees keep
+  their heights, but what is placed from the asset palette is put on the land,
+  and the ground and trees are painted where the pointer meets it. The land has
+  undo steps of its own (**Ctrl+Z** while the Land tool is chosen).
+
+Every change is one step of **Ctrl+Z** (undo) and **Ctrl+Y** (redo). Changes to
+buildings, models and trees draw the town map again: each building in the
+colour of its type, as the game shows it, and loose models and trees marked as
+Daggerfall's maps mark them, so wandering people keep off them. Daggerfall's
+own maps were drawn by its tools and are not matched exactly (most of a
+building's pixels agree). The game counts a cell's loose models and loose
+flats in a byte, and has room for 32 buildings; the properties show how many
+it holds of each.
+
+Drag the cell from the project panel onto a square of one of your settlements
+to use it there; its properties list the settlements using it. **▶ Test**
+tests it on its own. Deleting it empties the squares that used it.
+
+##### Your own buildings and their insides
+
+Select loose models (and any flats with them) in your outdoor cell and click
+**Make a building**: they become one building, standing where they stood, a
+house (House 2) until you choose its type. With a building also selected,
+**Add to the building** joins them to it instead. The player walks in through
+the faces of a building's models drawn with a building door texture, so give
+it one of Daggerfall's models with a door (the doors show as green boxes);
+models you imported have none.
+
+Double-click a building of your cell, or click **Edit inside…** in its
+properties, to edit its inside in a window of its own. An inside is edited as
+a dungeon cell is. Click to select (Shift adds), drag to move across, use
+**Q** and **E** (or **R**) to turn, **Z** and **X** to raise and lower,
+**Delete** to remove and **Ctrl+D** to copy. **Z** and **X** go by the
+**Snap moves to** step (0.1 m when it is off), or with Shift by 3.2 m, about a
+storey; while placing they raise and lower what is being placed. A part's
+place, height and turn are in the properties, with a marker's use and a
+person's gender and faction. The asset palette along the bottom places models
+(its **Interior Models** tab lists the room pieces, furniture, clutter and
+inside doors Daggerfall's insides use), flats, markers and people. Changes are
+steps of the cell's own **Ctrl+Z** and **Ctrl+Y**, in either window.
+
+Pieces snap together as in the dungeon editor, when placed and when one is
+dragged: a room, wall or stairs onto the open edge of a piece next to it, an
+inside door into a doorway (learned from Daggerfall's insides when the game
+data loads). What it snaps to is outlined in green. A model with an exit (a
+face drawn with a door texture) brought within 3 m of a door into the building
+snaps to stand its exit just inside that door, facing it, as Daggerfall's own
+insides have them: 0.15 m in (the wall's thickness), floors level. A door an
+exit already stands at is taken. Furniture does not snap. Hold Alt to place or
+move without snapping.
+
+An inside can reach past its building's outside walls: the game lays it out on
+its own, out of sight of the outdoors, and many of Daggerfall's own insides are
+bigger than their buildings.
+**Start from one of Daggerfall's insides** copies the inside of any of
+Daggerfall's buildings in place of this one. It fits that building's outside
+model, so use the same model, or move the inside to fit.
+
+The window draws the ways in and out as Daggerfall Unity uses them. The inside
+is laid out in the space of the outside model the player walks in by, so each
+door into the building (green, labelled **Entrance 1**, **2**…) shows where it
+stands inside, and **Show the outside** draws the building's models faded
+round the inside to line the two up. Walking in, the game finds the enter (or
+rest) marker nearest to the door and lands the player in front of the exit
+nearest to that marker; a dashed line from each entrance shows the way. The
+exits are the faces of the inside's models drawn with door textures (orange);
+leaving by one puts the player outside the building's door nearest to it. Under
+**Ways in and out** the properties list them and say what stops the building
+from being entered or left: no door outside, no models inside, no enter
+marker, no exit.
+
 ### Projects
 
-Cells and dungeons from Daggerfall open read-only. Trying to change one (moving,
-placing, deleting or editing an object) shows *You cannot edit cells from
-Daggerfall* (or *dungeons*) with **Create a copy** and **Cancel**. A copy is
-named after the original with `-Copy` added, for example `N0000004-Copy` or
-`Privateer's Hold-Copy`, and opens in place so the change can be made again.
-Right-clicking a Daggerfall entry also offers **Create a copy**.
+Cells, dungeons, settlements and outdoor cells from Daggerfall open read-only.
+Trying to change one (moving, placing, deleting or editing an object, painting
+an outdoor cell's ground or trees, or filling, moving or emptying a
+settlement's squares) shows *You cannot edit cells from Daggerfall* (or
+*dungeons*, *settlements*, *outdoor cells*) with **Create a copy** and
+**Cancel**. A copy is named after the original with `-Copy` added, for example
+`N0000004-Copy` or `Privateer's Hold-Copy`, and opens in place, looking as the
+original did, so the change can be made again. Right-clicking a Daggerfall
+entry also offers **Create a copy**.
 
 The cells in a dungeon are Daggerfall's own cells too, so they stay read-only
 even in a copied dungeon. Changing a cell in a Daggerfall dungeon copies both
@@ -716,6 +940,12 @@ changing a Daggerfall cell in a copied dungeon copies just the cell for that
 dungeon. The cell copy is an ordinary project cell the dungeon now uses, and
 each such cell belongs to one dungeon: duplicating the dungeon duplicates its
 cells too, and deleting the cell puts the Daggerfall cell back.
+
+Settlements work the same way. Changing a cell in the cell window of a
+Daggerfall settlement copies both the settlement and that cell (*You cannot
+edit settlements from Daggerfall*); changing a Daggerfall cell of your own
+settlement copies just the cell, which takes its place in that square.
+**Make an editable copy for …** in the cell window's properties does the same.
 
 Copies belong to the project and are listed loose at the top level of the
 project panel. Right-click them to open, rename, duplicate, move or delete them,
@@ -737,11 +967,71 @@ uses by id; its other cells are read from the game data when it is opened. A
 dungeon's location (map position, location type, discovered and entrance) is
 saved with it.
 
+### Importing Daggerfall Unity mods
+
+**File > Import Daggerfall Unity mod…** brings what a Daggerfall Unity mod
+(a `.dfmod` file) holds into your project, to look at, change and build on.
+The window opens in Daggerfall Unity's own mods folder when its folder is
+known. The mod itself is not changed. A window lists what the mod has that a
+project can use, each with a tick box:
+
+* **Locations**: dungeons and settlements the mod adds
+  (`locationnew-….json`) or puts in the place of Daggerfall's
+  (`location-<region>-<index>.json`). A location with a dungeon becomes a
+  project dungeon, laid out with its cells; any other becomes a settlement,
+  with its cells and list of buildings. Each is placed where the mod puts it,
+  taking the place of Daggerfall's location for a replacement. A dungeon's
+  way in is the Daggerfall dungeon built with the same outdoor cells; when the
+  mod gives it outdoor cells of its own, choose an entrance in its properties
+  (the import says which).
+* **Dungeon cells** (`<NAME>.RDB.json`) and **outdoor cells**
+  (`<NAME>.RMB.json`): each becomes a cell or outdoor cell of your project.
+* **Replaced buildings** (`<NAME>.RMB-<index>-building<n>.json`): each
+  outdoor cell of Daggerfall's the mod changes comes in as an outdoor cell of
+  your project with its buildings replaced, as Daggerfall Unity reads it.
+* **Models**: the mod's prefabs named after a model id become imported models
+  (under **Custom Models** in the asset palette), each part with its
+  material's image, or the image the mod gives it at run time (a Daggerfall
+  image, or one of the mod's own named after an archive).
+* **Images**: the mod's images for texture archives Daggerfall does not have
+  (`<archive>_<record>-0`), such as new flats: they show in the editor and
+  are listed under **All Flats** in the asset palette. The game shows them
+  only while the mod is installed; an export does not carry them.
+* **Models of other mods**: models the mod's cells use that neither it nor
+  Daggerfall has, which it counts on another mod for. "Dungeons of
+  Daggerfall", for one, builds its ruins on the hills and cliffs of "RMB
+  Resource Pack" (90 metres across and up to 44 high) without carrying them:
+  brought in without them, its towers stand in the air. They come only from
+  mods you imported before (models of yours imported with the mod itself).
+  While the window is open, the editor looks for them in those mods (a few
+  seconds; **Import** waits for it), and lists each with the mod it was
+  found in. They come in as imported models, as the mod's own do, and the
+  cells use them; one brought in before from the same mod is used again.
+  Models found only in mods beside it that you have not imported stay out:
+  the window names the mod that has them, in orange, so you can import them
+  from it first and then this mod. Any found in no mod are named too: they
+  will be missing. In the game they show only while that other mod is
+  installed too.
+
+Locations, cells and replaced buildings are ticked to start with, models and
+images are not; what the ticked items need of the mod
+comes in too (the cells a location is built with, the models and images its
+cells use, and the models of other mods they use). Everything goes into a folder named after the mod. The cells
+brought in use the imported models' new ids. The mod's files that cannot be
+read are listed (some mods carry empty files, or a model without a mesh), and
+so are dungeons whose entrance needs choosing.
+
+The editor reads mods built as Daggerfall Unity's mod builder builds them:
+Unity 2019 asset bundles compressed with LZ4, with their objects' type
+trees. Textures in RGB, RGBA, DXT1 and DXT5 are read; other formats leave a
+model's part in its material's colour.
+
 ### Exporting to Daggerfall Unity
 
 **File > Export to Daggerfall Unity…** turns the project into a
 [Daggerfall Unity](https://www.dfworkshop.net/) mod that adds the project
-dungeons you choose to the game as new locations. The window has:
+dungeons and settlements you choose to the game, as new locations or in the
+place of Daggerfall's. The window has:
 
 * **Mod**: the mod's title, version, author, contact and description, shown in
   Daggerfall Unity's mod list. They are saved with the project.
@@ -758,6 +1048,25 @@ dungeons you choose to the game as new locations. The window has:
   dungeon replacing Castle Daggerfall) whether its foyer doors fix still works,
   and a dungeon with no quest marker or quest item marker, which quests never
   choose.
+* **Settlements** (when the project has any): every project settlement with a
+  tick box, as for dungeons. A ticked settlement needs every square filled, a
+  free spot in a region (or a location of Daggerfall's to take the place of),
+  and a name no other location of its region has: Daggerfall Unity cannot load
+  a region where two locations share a name. Each becomes a location file in
+  `WorldData`: `locationnew-<name>-<region>.json` for a new location, or
+  `location-<region>-<index>.json` in the place of one of Daggerfall's, which
+  keeps that location's ids, map id, type and travel map setting, as the game's
+  own map table still knows it by them (the yellow notes say so). Its list of
+  buildings lists every building of its cells in order, each named one with
+  the name, faction and quality the game hands it. A location is replaced only
+  once: a settlement and a dungeon of the project cannot both replace it. Your
+  own outdoor cells in it are written beside it as block files
+  (`WorldData/DDM00017.RMB.json`, named after the cell: see
+  [Your own outdoor cells](#your-own-outdoor-cells)), with the imported models
+  they hold when a `.dfmod` is built. A settlement whose land is shaped (see
+  [Shaping the land](#shaping-the-land)) puts a script in the mod,
+  `<mod>Land.cs.txt`, which shapes the land of its map pixel when the game
+  makes it.
 * **Output**: the folder to export into. A folder named after the mod is made
   there, holding:
   * `WorldData/location-<region>-<index>.json` for each dungeon that replaces
@@ -786,7 +1095,9 @@ dungeons you choose to the game as new locations. The window has:
   stay black; if one has scaled objects, it warns that scaled objects do not
   export in loose files, only in a `.dfmod`, and they keep their usual size; if
   one uses custom models, it warns that loose files cannot carry them and they
-  will be missing in the game. The export still goes ahead. An export for a `.dfmod` leaves scaled objects out of
+  will be missing in the game; if a ticked settlement's land is shaped, it
+  warns that shaped land does not work in loose files and the settlement
+  stands on the land as the game makes it. The export still goes ahead. An export for a `.dfmod` leaves scaled objects out of
   the `WorldData` cells (the mod's script adds them), so for loose files export
   with **Files only**. Tick the platforms to build for;
   each gets its own `.dfmod` in a `Windows`, `Linux` or `macOS` folder next to the
@@ -844,7 +1155,12 @@ Up and Page Down) go straight up and down.
   would be, so it must be placed and ready to export.
 * A **settlement** asks too. *On its own* sets it down on flat, bare land and
   starts you at the clear spot nearest its middle; *where it is* starts you
-  where travelling there arrives.
+  where travelling there arrives. A settlement of your project is tested where
+  it is as it would be exported, so it must be placed and ready to export; on
+  its own, every square needs a cell. Either way, its land is shaped as in
+  the editor. (A location set down on its own whose name
+  its region already has gets " (test)" after its name, as Daggerfall Unity
+  cannot load a region where two locations share a name.)
 
 Outdoor tests start in the season the view is drawn in, with clear weather.
 
@@ -854,7 +1170,8 @@ first time and again when Daggerfall Unity is updated. The copy runs in
 Daggerfall Unity's portable mode, so its settings, saved games and log stay
 in its own folder; it starts from your settings and key bindings, without
 your mods. A small mod of the program's own starts the test; it is built
-with Unity 2019.4 the first time, as for exporting a `.dfmod`.
+with Unity 2019.4 the first time, as for exporting a `.dfmod`, and again when
+a new version of the program changes it.
 
 A test shows everything a `.dfmod` export would: imported models, a
 dungeon's own music and sky, its chosen song, and scaled objects at their
@@ -989,9 +1306,10 @@ narrower opening can slide along a wider one. Thin models such as doors fit
 into an opening, standing on its floor, and into the doorways inside pieces
 where Daggerfall's own cells put doors (learned from every cell when the game
 data loads), turned the way those doors are. The closest match in size wins,
-then the nearest. A face something is already joined to (another piece, or a
-door standing in it) is taken and not snapped to again. Hold Alt to place
-without snapping. **Grid lock** on the menu bar (or G) snaps objects to the grid while they are
+then the nearest. An opening another piece is joined to is taken and not
+snapped to again; so is one a door stands in, for another door (a door still
+goes between two pieces, and a piece still joins one with a door in it). Hold
+Alt to place without snapping. **Grid lock** on the menu bar (or G) snaps objects to the grid while they are
 moved or placed: the position along the dragged axis lands on a grid line,
 which is drawn faintly at the chosen step (0.4, 0.8, 1.6 or 3.2 m, that is 16,
 32, 64 or 128 game units). Placed objects appear in the outliner under the quarter of the cell they
@@ -1045,7 +1363,7 @@ implemented yet.
 
 | Path | Purpose |
 | --- | --- |
-| `src/arena2/` | Readers for BSA archives, ARCH3D models, RDB and RMB blocks, textures, palettes, the world map, and the sounds, text records, spells and factions objects refer to |
+| `src/arena2/` | Readers for BSA archives, ARCH3D models, RDB and RMB blocks (an RMB block whole, as stored, and laid out as the game places it), textures, palettes, the world map, and the sounds, text records, spells and factions objects refer to |
 | `src/sound_player.rs` | Playing Daggerfall's sound effects with the system's own player |
 | `src/buildings.rs` | Settlements' buildings: which of a location's own each is, their names, entrances and insides |
 | `src/unity_install.rs` | Finding Daggerfall Unity's install and reading the word lists building and people's names are made from |
@@ -1053,12 +1371,14 @@ implemented yet.
 | `src/arena2/flats_cfg.rs` | Reading `FLATS.CFG`: what each image of a person shows, and their gender outdoors |
 | `src/app/interior_view.rs` | The read-only view of a building's inside, and its properties |
 | `src/scene.rs` | Editable object list built from an RDB block |
-| `src/project.rs` | Project files (`.ddm`): the user's cells, dungeons and folders |
+| `src/project.rs` | Project files (`.ddm`): the user's cells, dungeons, settlements, outdoor cells and folders (`project/outdoor_file.rs` keeps an outdoor cell a line per record) |
+| `src/settlement.rs` | What the game makes of a project settlement: its location, the dungeon under it, its list of buildings |
+| `src/land.rs` | The shaped land under a project settlement or outdoor cell: its heights, the map pixel (or cell) they cover, a town's cells' land together, and the brushes that shape it |
 | `src/encounters.rs` | Dungeon types and the enemies random enemy markers can become |
 | `src/loot.rs` | What a dungeon's treasure holds: the loot table of its type |
 | `src/lighting.rs` | The game's lights: dungeons' lights, insides' lamps and street lamps at night |
 | `src/music.rs`, `src/arena2/hmi.rs` | Dungeon music: how the game picks a song, reading Daggerfall's HMI songs, and playing them |
-| `src/export/` | Exporting the project as a Daggerfall Unity mod: world data JSON, manifest, music, skybox and scaled-object scripts, and the .dfmod built with Unity |
+| `src/export/` | Exporting the project as a Daggerfall Unity mod: world data JSON (dungeons, and settlements in `settlements.rs`), manifest, music, skybox, scaled-object and land scripts (`land_script.rs` shapes the land under settlements), and the .dfmod built with Unity |
 | `src/playtest/` | Testing in Daggerfall Unity: the test's world data and where it starts, empty map spots and clear spots, the copy of Daggerfall Unity tests run in, and the mod that starts them |
 | `src/catalog.rs` | Placeable assets, gathered from the game data at run time |
 | `src/prefabs.rs` | The user's prefabs: saving them, and placing their objects |
@@ -1071,11 +1391,16 @@ implemented yet.
 | `src/render/` | wgpu renderer (models, billboards, helper lines) drawing into an egui texture |
 | `src/app/` | egui application: main window, menus, dialogs and cell editor windows |
 | `src/app/project_panel.rs` | The project panel: dungeons or cells, Daggerfall's and the project's; settlements and outdoor cells |
-| `src/app/exterior_view.rs` | The read-only view of a settlement or outdoor cell, and its properties |
+| `src/app/exterior_view.rs` | The view of a settlement or outdoor cell, and its properties: Daggerfall's read-only, the project's settlements editable |
+| `src/app/exterior_view/cell_editor.rs` | Editing a project outdoor cell in that view: selecting, moving, turning and placing, painting ground and trees, shaping its land, undo |
+| `src/outdoor_cell.rs` | Changing a project outdoor cell as the game stores it: parts moved, turned, added and removed, its town map drawn again |
+| `src/dfmod/` | Reading Daggerfall Unity mods (`.dfmod`): Unity asset bundles and their objects, textures, meshes and prefabs, world data JSON, and bringing them into a project, with the models they use from other mods imported before (`borrowed.rs`) |
+| `src/imported_images.rs` | Images imported from mods for texture archives Daggerfall does not have |
+| `src/app/mod_import_window.rs` | The window choosing what of a mod to bring in |
 | `src/exterior.rs` | Outdoor cells as scenes: their objects, and their ground in a climate's tiles |
 | `src/app/room_editor/` | The cell editor: outliner, properties, asset palette, viewport, undo history |
 | `src/app/dungeon_view.rs` | Whole-dungeon view with cell highlighting, and the dungeon's properties |
-| `src/app/world_map.rs` | The world map window for choosing a dungeon's spot |
+| `src/app/world_map.rs` | The world map window for choosing a dungeon's or settlement's spot |
 | `src/app/entrance_picker.rs` | The entrance window: every dungeon entrance, with a 3D preview |
 | `src/app/export_window.rs` | The Export to Daggerfall Unity window |
 | `src/app/playtest_ui.rs` | The Test button: asking how to test, readying the test in the background |

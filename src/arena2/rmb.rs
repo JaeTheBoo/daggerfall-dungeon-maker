@@ -173,7 +173,8 @@ pub struct GroundTile {
 }
 
 impl GroundTile {
-    fn from_byte(byte: u8) -> Self {
+    /// The tile the game's data stores as `byte` (see [`GroundTile::to_byte`]).
+    pub fn from_byte(byte: u8) -> Self {
         Self { record: byte & 0x3f, rotated: byte & 0x40 != 0, flipped: byte & 0x80 != 0 }
     }
 }
@@ -184,8 +185,12 @@ pub struct RmbModel {
     pub model_id: u32,
     /// World position relative to the block's corner.
     pub position: Vec3,
-    /// Rotation around the vertical axis, in degrees, as the editor's objects store it.
-    pub yaw_degrees: f32,
+    /// Rotation in degrees, as the editor's objects store it (see
+    /// [`crate::scene::SceneObject::rotation_degrees`]). Daggerfall's own
+    /// models only turn round the vertical axis (Y).
+    pub rotation_degrees: Vec3,
+    /// Its size along its own axes, if it is scaled (only a project's cells scale models).
+    pub scale: Option<Vec3>,
 }
 
 /// A flat placed in an RMB block.
@@ -203,54 +208,320 @@ pub struct RmbFlat {
     pub record_offset: u32,
 }
 
-/// One model record as stored in the file.
-struct ModelRecord {
-    model_id: u32,
-    object_type: u8,
-    /// Position in native units, as stored (Y down).
-    native: IVec3,
-    rotation: f32,
+/// An RMB block as stored: everything of it Daggerfall Unity reads, in
+/// native units (Y down), so that a copy can be changed and written out as
+/// the game's block JSON. [`RmbData::layout`] places it as the game does.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RmbData {
+    /// Its buildings, in order.
+    pub buildings: Vec<RmbBuildingRecord>,
+    /// Its loose ("misc") models.
+    pub models: Vec<RmbModelRecord>,
+    /// Its loose flats, with the markers among them (where fast travel puts the player).
+    pub flats: Vec<RmbFlatRecord>,
+    /// Its ground: 16 × 16 tiles, rows from the north, each from the west.
+    pub ground: Vec<GroundTile>,
+    /// The nature flat (a tree, rock or bush) of each ground tile, in the same
+    /// order: its record in the climate's nature archive, or -1 for none
+    /// (the game also leaves out record 0).
+    pub scenery: Vec<i32>,
+    /// Its town map: 64 × 64 bytes (see [`RmbBlock::automap`]).
+    pub automap: Vec<u8>,
 }
 
-impl ModelRecord {
-    /// The position in native units with Y flipped up.
-    fn position(&self) -> Vec3 {
-        Vec3::new(self.native.x as f32, -self.native.y as f32, self.native.z as f32)
-    }
+/// One building of an [`RmbData`]: where it stands, its data, its outside and its inside.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RmbBuildingRecord {
+    /// Its type, name seed, faction and quality, as the block gives them
+    /// (a location's list replaces those of its named buildings).
+    pub data: LocationBuilding,
+    /// The location id its data names.
+    pub location_id: u16,
+    /// The file name the original editor gave it, for example `KRAVE01.HS2`.
+    pub other_name: String,
+    /// Where it stands, in native units: `x` from the block's west edge,
+    /// `z` from its north edge.
+    pub x: i32,
+    pub z: i32,
+    /// Its turn round the vertical, in native units (2048 to a full turn).
+    pub rotation: i32,
+    /// What stands outside: its models (the first is the building itself)
+    /// and flats, placed from where it stands.
+    pub exterior: RmbObjects,
+    /// Its inside, in the inside's own space.
+    pub interior: RmbObjects,
 }
 
-/// One flat (or person) record as stored in the file.
-struct FlatRecord {
-    texture: TextureKey,
-    native: IVec3,
-    faction_id: u16,
-    flags: u8,
-    /// Where the record is in the block's data.
-    offset: u32,
+/// The objects of one side (outside or inside) of a building.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RmbObjects {
+    pub models: Vec<RmbModelRecord>,
+    pub flats: Vec<RmbFlatRecord>,
+    /// Points where the game can place enemies (insides only).
+    pub spawn_points: Vec<IVec3>,
+    /// The people: shopkeepers, guild members, quest givers (insides only).
+    pub people: Vec<RmbFlatRecord>,
+    /// Doors that open and close (insides only).
+    pub doors: Vec<RmbDoorRecord>,
 }
 
-impl FlatRecord {
-    /// The position in native units with Y flipped up.
-    fn position(&self) -> Vec3 {
-        Vec3::new(self.native.x as f32, -self.native.y as f32, self.native.z as f32)
-    }
+/// A model record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RmbModelRecord {
+    pub model_id: u32,
+    /// What kind of model it is; [`PROP_OBJECT_TYPE`] for props.
+    pub object_type: u8,
+    /// Its position as stored, in native units.
+    pub position: IVec3,
+    /// Its turns round X, Y and Z, in native units. Daggerfall's own models
+    /// only turn round Y; Daggerfall Unity reads all three from block JSON.
+    pub rotation: IVec3,
+    /// Its size along its own axes, if it is scaled; Daggerfall Unity reads
+    /// it from block JSON (Daggerfall's own are never scaled).
+    pub scale: Option<Vec3>,
 }
 
-/// The objects of one side (outside or inside) of a building record.
-#[derive(Default)]
-struct Subrecord {
-    models: Vec<ModelRecord>,
-    flats: Vec<FlatRecord>,
-    spawn_points: Vec<IVec3>,
-    people: Vec<FlatRecord>,
-    doors: Vec<InteriorDoor>,
+/// A flat or person record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RmbFlatRecord {
+    /// Where its record is in the block's data. The game knows the flat by it
+    /// in saved games and makes a person's name from it, so it is unique in its block.
+    pub record_offset: u32,
+    /// Its position as stored, in native units.
+    pub position: IVec3,
+    pub texture: TextureKey,
+    /// For people, their faction (see `FACTION.TXT`); 0 for none.
+    pub faction_id: u16,
+    pub flags: u8,
+}
+
+/// A door record (insides only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RmbDoorRecord {
+    /// Where its record is in the block's data, which the game knows it by in saved games.
+    pub record_offset: u32,
+    /// Its position as stored, in native units.
+    pub position: IVec3,
+    /// Its turn round the vertical, in native units.
+    pub rotation: i16,
+    pub open_rotation: i16,
+    /// Which of the five inside door models it is.
+    pub model_index: u8,
+}
+
+/// What a model or flat of a laid out block (see [`RmbData::layout_with_parts`]) comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RmbPart {
+    /// The outside of building `n`.
+    Building(usize),
+    /// Loose model `n`.
+    Model(usize),
+    /// Loose flat `n`.
+    Flat(usize),
+    /// The nature flat of ground tile `n` (in [`RmbData::scenery`]'s order).
+    Tree(usize),
+}
+
+/// What each model and flat of a laid out block comes from, in the block's order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RmbLayoutParts {
+    pub models: Vec<RmbPart>,
+    pub flats: Vec<RmbPart>,
 }
 
 /// Prop models: their stored position is their bottom's.
-const PROP_OBJECT_TYPE: u8 = 3;
+pub const PROP_OBJECT_TYPE: u8 = 3;
 
-/// Parses the RMB block called `name` from its `BLOCKS.BSA` record.
+/// The rotation, in the editor's degrees, of a model record turned by `rotation` native units.
+fn record_rotation_degrees(rotation: IVec3) -> Vec3 {
+    // Native rotations turn the opposite way to world rotations.
+    Vec3::ZERO - rotation.as_vec3() / NATIVE_ROTATION_UNITS_PER_DEGREE
+}
+
+/// The editor's rotation in degrees (see [`crate::scene::SceneObject::rotation`]) as a quaternion.
+fn quaternion_of(degrees: Vec3) -> Quat {
+    let radians = degrees * (std::f32::consts::PI / 180.0);
+    Quat::from_euler(glam::EulerRot::ZXY, radians.z, radians.x, radians.y)
+}
+
+/// A quaternion as the editor's rotation in degrees.
+fn degrees_of(rotation: Quat) -> Vec3 {
+    let (z, x, y) = rotation.to_euler(glam::EulerRot::ZXY);
+    Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
+}
+
+impl GroundTile {
+    /// The tile as the game's data stores it: its record, plus 0x40 when it
+    /// is rotated and 0x80 when it is flipped.
+    pub fn to_byte(self) -> u8 {
+        (self.record & 0x3f) | if self.rotated { 0x40 } else { 0 } | if self.flipped { 0x80 } else { 0 }
+    }
+}
+
+impl RmbBuildingRecord {
+    /// Where it stands, in world units from the block's south-west corner.
+    pub fn origin(&self) -> Vec3 {
+        Vec3::new(self.x as f32, 0.0, RMB_BLOCK_SIDE_NATIVE - self.z as f32) * WORLD_SCALE
+    }
+
+    /// Its turn round the vertical, in the editor's degrees.
+    pub fn yaw_degrees(&self) -> f32 {
+        -(self.rotation as f32) / NATIVE_ROTATION_UNITS_PER_DEGREE
+    }
+
+    /// Where the flats outside it are placed from, in world units: unlike
+    /// its models, they move with it but do not turn with it.
+    pub fn flats_origin(&self) -> Vec3 {
+        Vec3::new(self.x as f32, 0.0, -(self.z as f32)) * WORLD_SCALE
+    }
+}
+
+impl RmbModelRecord {
+    /// A model record at `position`, turned by `rotation` (native units).
+    pub fn new(model_id: u32, position: IVec3, rotation: IVec3) -> Self {
+        Self { model_id, object_type: 0, position, rotation, scale: None }
+    }
+
+    /// Its position with Y flipped up, in native units.
+    fn up_position(&self) -> Vec3 {
+        Vec3::new(self.position.x as f32, -self.position.y as f32, self.position.z as f32)
+    }
+}
+
+impl RmbFlatRecord {
+    /// Its position with Y flipped up, in native units.
+    fn up_position(&self) -> Vec3 {
+        Vec3::new(self.position.x as f32, -self.position.y as f32, self.position.z as f32)
+    }
+}
+
+impl RmbData {
+    /// The block laid out as Daggerfall Unity's `RMBLayout` places it, called `name`.
+    pub fn layout(&self, name: &str) -> RmbBlock {
+        self.layout_with_parts(name).0
+    }
+
+    /// The block laid out as Daggerfall Unity's `RMBLayout` places it, called
+    /// `name`, with what each of its models and flats comes from.
+    pub fn layout_with_parts(&self, name: &str) -> (RmbBlock, RmbLayoutParts) {
+        let mut block = RmbBlock {
+            name: name.to_string(),
+            ground: self.ground.clone(),
+            automap: self.automap.clone(),
+            ..RmbBlock::default()
+        };
+        let mut parts = RmbLayoutParts::default();
+        let to_world = |native: Vec3| native * WORLD_SCALE;
+
+        // Buildings: their outside models turn with the building, their flats do not.
+        for (index, building) in self.buildings.iter().enumerate() {
+            let building_yaw = building.yaw_degrees();
+            let turn = Quat::from_rotation_y(building_yaw.to_radians());
+            let origin = building.origin();
+            let first_model = block.models.len();
+            for record in &building.exterior.models {
+                let own = record_rotation_degrees(record.rotation);
+                // Turns round the vertical alone add up exactly.
+                let rotation_degrees = match own.x == 0.0 && own.z == 0.0 {
+                    true => Vec3::new(0.0, building_yaw + own.y, 0.0),
+                    false => degrees_of(turn * quaternion_of(own)),
+                };
+                block.models.push(RmbModel {
+                    model_id: record.model_id,
+                    position: origin + turn * to_world(record.up_position()),
+                    rotation_degrees,
+                    scale: record.scale,
+                });
+                parts.models.push(RmbPart::Building(index));
+            }
+            let flats_origin = building.flats_origin();
+            for record in &building.exterior.flats {
+                // Daggerfall Unity has no use for the markers outside buildings.
+                if record.texture.archive == EDITOR_FLATS_ARCHIVE {
+                    continue;
+                }
+                let native =
+                    record.up_position() + Vec3::new(0.0, BLOCK_FLATS_OFFSET_Y, RMB_BLOCK_SIDE_NATIVE);
+                block.flats.push(RmbFlat {
+                    texture: preview_texture(record.texture),
+                    base_position: flats_origin + to_world(native),
+                    faction_id: record.faction_id,
+                    flags: record.flags,
+                    record_offset: record.record_offset,
+                });
+                parts.flats.push(RmbPart::Building(index));
+            }
+            block.buildings.push(RmbBuilding {
+                data: building.data,
+                other_name: building.other_name.clone(),
+                models: first_model..block.models.len(),
+                interior: interior_of(&building.interior),
+            });
+        }
+
+        // Loose models and flats.
+        for (index, record) in self.models.iter().enumerate() {
+            let native = record.up_position() + Vec3::new(0.0, PROPS_OFFSET_Y, RMB_BLOCK_SIDE_NATIVE);
+            block.models.push(RmbModel {
+                model_id: record.model_id,
+                position: to_world(native),
+                rotation_degrees: record_rotation_degrees(record.rotation),
+                scale: record.scale,
+            });
+            parts.models.push(RmbPart::Model(index));
+        }
+        for (index, record) in self.flats.iter().enumerate() {
+            let native = record.up_position() + Vec3::new(0.0, BLOCK_FLATS_OFFSET_Y, RMB_BLOCK_SIDE_NATIVE);
+            block.flats.push(RmbFlat {
+                texture: preview_texture(record.texture),
+                base_position: to_world(native),
+                faction_id: record.faction_id,
+                flags: record.flags,
+                record_offset: record.record_offset,
+            });
+            parts.flats.push(RmbPart::Flat(index));
+        }
+
+        // Nature scenery: one tree or rock per marked ground tile. Rows are stored north first.
+        for tile_y in 0..GROUND_TILES {
+            for tile_x in 0..GROUND_TILES {
+                let index = (GROUND_TILES - 1 - tile_y) * GROUND_TILES + tile_x;
+                let record = self.scenery.get(index).copied().unwrap_or(-1);
+                if !(1..=i32::from(u8::MAX)).contains(&record) {
+                    continue;
+                }
+                block.flats.push(RmbFlat {
+                    texture: TextureKey::new(PREVIEW_NATURE_ARCHIVE, record as u8),
+                    base_position: to_world(tree_position(tile_x, tile_y)),
+                    faction_id: 0,
+                    flags: 0,
+                    record_offset: 0,
+                });
+                parts.flats.push(RmbPart::Tree(index));
+            }
+        }
+        (block, parts)
+    }
+}
+
+/// Where the tree of the ground tile `tile_x` from the west and `tile_y`
+/// from the south stands, in native units with Y up (the game stands it at
+/// the tile's north-west corner).
+pub fn tree_position(tile_x: usize, tile_y: usize) -> Vec3 {
+    Vec3::new(
+        tile_x as f32 * GROUND_TILE_SIDE,
+        NATURE_FLATS_OFFSET_Y,
+        tile_y as f32 * GROUND_TILE_SIDE + GROUND_TILE_SIDE,
+    )
+}
+
+/// Parses the RMB block called `name` from its `BLOCKS.BSA` record, laid out as the game places it.
 pub fn parse_rmb_block(name: &str, data: &[u8]) -> Arena2Result<RmbBlock> {
+    Ok(parse_rmb_data(name, data)?.layout(name))
+}
+
+/// Reads the RMB block called `name` from its `BLOCKS.BSA` record, as stored.
+pub fn parse_rmb_data(name: &str, data: &[u8]) -> Arena2Result<RmbData> {
     let mut reader = ByteReader::new(data);
     let building_count = usize::from(reader.read_u8()?);
     let misc_model_count = usize::from(reader.read_u8()?);
@@ -262,16 +533,16 @@ pub fn parse_rmb_block(name: &str, data: &[u8]) -> Arena2Result<RmbBlock> {
     let mut building_positions = Vec::with_capacity(building_count);
     for index in 0..MAX_BUILDINGS {
         reader.skip(8);
-        let x = reader.read_i32()? as f32;
-        let z = reader.read_i32()? as f32;
-        let rotation = reader.read_i32()? as f32;
+        let x = reader.read_i32()?;
+        let z = reader.read_i32()?;
+        let rotation = reader.read_i32()?;
         if index < building_count {
             building_positions.push((x, z, rotation));
         }
     }
     debug_assert_eq!(BUILDING_POSITION_SIZE, 20);
     let building_data = reader.read_bytes(MAX_BUILDINGS * BUILDING_DATA_SIZE)?;
-    let building_data: Vec<LocationBuilding> = (0..building_count)
+    let building_data: Vec<(LocationBuilding, u16)> = (0..building_count)
         .map(|building| read_building_data(&building_data[building * BUILDING_DATA_SIZE..]))
         .collect::<Arena2Result<_>>()?;
     reader.skip(MAX_BUILDINGS * 4); // Unknown section.
@@ -285,7 +556,12 @@ pub fn parse_rmb_block(name: &str, data: &[u8]) -> Arena2Result<RmbBlock> {
         .iter()
         .map(|&byte| GroundTile::from_byte(byte))
         .collect();
-    let scenery = reader.read_bytes(GROUND_TILES * GROUND_TILES)?;
+    // As Daggerfall Unity reads them: 255 for none, else four times the record after.
+    let scenery = reader
+        .read_bytes(GROUND_TILES * GROUND_TILES)?
+        .iter()
+        .map(|&byte| if byte == u8::MAX { -1 } else { i32::from(byte) / 4 - 1 })
+        .collect();
     let automap = reader.read_bytes(AUTOMAP_SIZE)?.to_vec();
     reader.skip(NAME_LENGTH); // The block's own name.
     let names = reader.read_bytes(MAX_BUILDINGS * NAME_LENGTH)?;
@@ -294,127 +570,60 @@ pub fn parse_rmb_block(name: &str, data: &[u8]) -> Arena2Result<RmbBlock> {
         field.iter().take_while(|&&byte| byte != 0).map(|&byte| char::from(byte)).collect::<String>()
     };
 
-    let mut block = RmbBlock { name: name.to_string(), ground, automap, ..RmbBlock::default() };
-    let to_world = |native: Vec3| native * WORLD_SCALE;
-
-    // Buildings: their outside models turn with the building, their flats do not.
+    let mut block = RmbData { ground, scenery, automap, ..RmbData::default() };
     let mut position = reader.position();
-    for (index, &(building_x, building_z, building_rotation)) in building_positions.iter().enumerate() {
+    for (index, &(x, z, rotation)) in building_positions.iter().enumerate() {
         let end = position + building_sizes[index];
-        let (outside, inside_start) = read_subrecord(data, position, end)?;
+        let (exterior, inside_start) = read_objects(data, position, end)?;
         // A building without room for an inside after its outside has none.
-        let inside = match inside_start + OBJECT_HEADER_SIZE <= end {
-            true => {
-                read_subrecord(data, inside_start, end).map(|(inside, _)| inside).unwrap_or_else(|error| {
-                    log::warn!("{name}: the inside of building {index} does not read: {error}");
-                    Subrecord::default()
-                })
-            }
-            false => Subrecord::default(),
+        let interior = match inside_start + OBJECT_HEADER_SIZE <= end {
+            true => read_objects(data, inside_start, end).map(|(inside, _)| inside).unwrap_or_else(|error| {
+                log::warn!("{name}: the inside of building {index} does not read: {error}");
+                RmbObjects::default()
+            }),
+            false => RmbObjects::default(),
         };
-
-        let building_yaw = -building_rotation / NATIVE_ROTATION_UNITS_PER_DEGREE;
-        let turn = Quat::from_rotation_y(building_yaw.to_radians());
-        let origin = to_world(Vec3::new(building_x, 0.0, RMB_BLOCK_SIDE_NATIVE - building_z));
-        let first_model = block.models.len();
-        for record in &outside.models {
-            block.models.push(RmbModel {
-                model_id: record.model_id,
-                position: origin + turn * to_world(record.position()),
-                yaw_degrees: building_yaw - record.rotation / NATIVE_ROTATION_UNITS_PER_DEGREE,
-            });
-        }
-        let flats_origin = to_world(Vec3::new(building_x, 0.0, -building_z));
-        for record in &outside.flats {
-            // Daggerfall Unity has no use for the markers outside buildings.
-            if record.texture.archive == EDITOR_FLATS_ARCHIVE {
-                continue;
-            }
-            let native = record.position() + Vec3::new(0.0, BLOCK_FLATS_OFFSET_Y, RMB_BLOCK_SIDE_NATIVE);
-            block.flats.push(RmbFlat {
-                texture: preview_texture(record.texture),
-                base_position: flats_origin + to_world(native),
-                faction_id: record.faction_id,
-                flags: record.flags,
-                record_offset: record.offset,
-            });
-        }
-        block.buildings.push(RmbBuilding {
-            data: building_data[index],
+        let (data, location_id) = building_data[index];
+        block.buildings.push(RmbBuildingRecord {
+            data,
+            location_id,
             other_name: other_name(index),
-            models: first_model..block.models.len(),
-            interior: interior_of(inside),
+            x,
+            z,
+            rotation,
+            exterior,
+            interior,
         });
         position = end;
     }
 
-    // Loose models and flats, with the markers among them (where fast travel puts the player).
+    // Loose models and flats.
     let mut misc = ByteReader::at(data, position);
     for _ in 0..misc_model_count {
-        let record = read_model_record(&mut misc)?;
-        let native = record.position() + Vec3::new(0.0, PROPS_OFFSET_Y, RMB_BLOCK_SIDE_NATIVE);
-        block.models.push(RmbModel {
-            model_id: record.model_id,
-            position: to_world(native),
-            yaw_degrees: -record.rotation / NATIVE_ROTATION_UNITS_PER_DEGREE,
-        });
+        block.models.push(read_model_record(&mut misc)?);
     }
     for _ in 0..misc_flat_count {
-        let record = read_flat_record(&mut misc)?;
-        let native = record.position() + Vec3::new(0.0, BLOCK_FLATS_OFFSET_Y, RMB_BLOCK_SIDE_NATIVE);
-        block.flats.push(RmbFlat {
-            texture: preview_texture(record.texture),
-            base_position: to_world(native),
-            faction_id: record.faction_id,
-            flags: record.flags,
-            record_offset: record.offset,
-        });
-    }
-
-    // Nature scenery: one tree or rock per marked ground tile. Rows are stored north first.
-    for tile_y in 0..GROUND_TILES {
-        for tile_x in 0..GROUND_TILES {
-            let value = scenery[(GROUND_TILES - 1 - tile_y) * GROUND_TILES + tile_x];
-            if value == 255 {
-                continue;
-            }
-            let record = i32::from(value) / 4 - 1;
-            if record < 1 {
-                continue;
-            }
-            let native = Vec3::new(
-                tile_x as f32 * GROUND_TILE_SIDE,
-                NATURE_FLATS_OFFSET_Y,
-                tile_y as f32 * GROUND_TILE_SIDE + GROUND_TILE_SIDE,
-            );
-            block.flats.push(RmbFlat {
-                texture: TextureKey::new(PREVIEW_NATURE_ARCHIVE, record as u8),
-                base_position: to_world(native),
-                faction_id: 0,
-                flags: 0,
-                record_offset: 0,
-            });
-        }
+        block.flats.push(read_flat_record(&mut misc)?);
     }
     Ok(block)
 }
 
-/// Reads one building data entry of the block's header.
-fn read_building_data(bytes: &[u8]) -> Arena2Result<LocationBuilding> {
+/// Reads one building data entry of the block's header, with the location id it names.
+fn read_building_data(bytes: &[u8]) -> Arena2Result<(LocationBuilding, u16)> {
     let mut reader = ByteReader::new(bytes);
     let name_seed = reader.read_u16()?;
     reader.skip(16); // Service time limit, then four values of unknown meaning.
     let faction_id = reader.read_u16()?;
     let sector = reader.read_i16()?;
-    let _location_id = reader.read_u16()?;
+    let location_id = reader.read_u16()?;
     let building_type = reader.read_u8()?;
     let quality = reader.read_u8()?;
-    Ok(LocationBuilding { name_seed, faction_id, sector, building_type, quality })
+    Ok((LocationBuilding { name_seed, faction_id, sector, building_type, quality }, location_id))
 }
 
 /// Reads one side of a building record starting at `start`, which must end
 /// by `end`. Returns it and where the next part starts.
-fn read_subrecord(data: &[u8], start: usize, end: usize) -> Arena2Result<(Subrecord, usize)> {
+fn read_objects(data: &[u8], start: usize, end: usize) -> Arena2Result<(RmbObjects, usize)> {
     let mut reader = ByteReader::at(data, start);
     let header = reader.read_bytes(OBJECT_HEADER_SIZE)?;
     let counts = [header[0], header[1], header[2], header[3], header[4]].map(usize::from);
@@ -428,44 +637,48 @@ fn read_subrecord(data: &[u8], start: usize, end: usize) -> Arena2Result<(Subrec
     if start + size > end.min(data.len()) {
         return Err(Arena2Error::format("objects past the end of the building record"));
     }
-    let mut subrecord = Subrecord::default();
+    let mut objects = RmbObjects::default();
     for _ in 0..models {
-        subrecord.models.push(read_model_record(&mut reader)?);
+        objects.models.push(read_model_record(&mut reader)?);
     }
     for _ in 0..flats {
-        subrecord.flats.push(read_flat_record(&mut reader)?);
+        objects.flats.push(read_flat_record(&mut reader)?);
     }
     for _ in 0..section3 {
         let point = IVec3::new(reader.read_i32()?, reader.read_i32()?, reader.read_i32()?);
         reader.skip(4);
-        subrecord.spawn_points.push(point);
+        objects.spawn_points.push(point);
     }
     for _ in 0..people {
-        subrecord.people.push(read_flat_record(&mut reader)?);
+        objects.people.push(read_flat_record(&mut reader)?);
     }
     for _ in 0..doors {
-        let native_position = IVec3::new(reader.read_i32()?, reader.read_i32()?, reader.read_i32()?);
-        let rotation = f32::from(reader.read_i16()?);
-        let _open_rotation = reader.read_i16()?;
+        let record_offset = reader.position() as u32;
+        let position = IVec3::new(reader.read_i32()?, reader.read_i32()?, reader.read_i32()?);
+        let rotation = reader.read_i16()?;
+        let open_rotation = reader.read_i16()?;
         let model_index = reader.read_u8()?;
         reader.skip(2);
-        subrecord.doors.push(InteriorDoor {
-            native_position,
-            yaw_degrees: -rotation / NATIVE_ROTATION_UNITS_PER_DEGREE,
-            model_index,
-        });
+        objects.doors.push(RmbDoorRecord { record_offset, position, rotation, open_rotation, model_index });
     }
-    Ok((subrecord, start + size))
+    Ok((objects, start + size))
 }
 
-/// A building's inside from its record.
-fn interior_of(inside: Subrecord) -> RmbInterior {
-    let flat = |record: &FlatRecord| InteriorFlat {
+impl RmbObjects {
+    /// These objects as a building's inside is laid out from (see [`RmbBuilding::interior`]).
+    pub fn to_interior(&self) -> RmbInterior {
+        interior_of(self)
+    }
+}
+
+/// A building's inside from its records.
+fn interior_of(inside: &RmbObjects) -> RmbInterior {
+    let flat = |record: &RmbFlatRecord| InteriorFlat {
         texture: record.texture,
-        native_position: record.native,
+        native_position: record.position,
         faction_id: record.faction_id,
         flags: record.flags,
-        record_offset: record.offset,
+        record_offset: record.record_offset,
     };
     RmbInterior {
         models: inside
@@ -473,15 +686,23 @@ fn interior_of(inside: Subrecord) -> RmbInterior {
             .iter()
             .map(|record| InteriorModel {
                 model_id: record.model_id,
-                native_position: record.native,
-                yaw_degrees: -record.rotation / NATIVE_ROTATION_UNITS_PER_DEGREE,
+                native_position: record.position,
+                yaw_degrees: -(record.rotation.y as f32) / NATIVE_ROTATION_UNITS_PER_DEGREE,
                 is_prop: record.object_type == PROP_OBJECT_TYPE,
             })
             .collect(),
         flats: inside.flats.iter().map(flat).collect(),
         people: inside.people.iter().map(flat).collect(),
-        doors: inside.doors,
-        spawn_points: inside.spawn_points,
+        doors: inside
+            .doors
+            .iter()
+            .map(|door| InteriorDoor {
+                native_position: door.position,
+                yaw_degrees: -f32::from(door.rotation) / NATIVE_ROTATION_UNITS_PER_DEGREE,
+                model_index: door.model_index,
+            })
+            .collect(),
+        spawn_points: inside.spawn_points.clone(),
     }
 }
 
@@ -494,30 +715,30 @@ fn preview_texture(texture: TextureKey) -> TextureKey {
 }
 
 /// Reads one model record: its id, type, stored position and rotation.
-fn read_model_record(reader: &mut ByteReader<'_>) -> Arena2Result<ModelRecord> {
+fn read_model_record(reader: &mut ByteReader<'_>) -> Arena2Result<RmbModelRecord> {
     let start = reader.position();
     let id_high = i32::from(reader.read_i16()?);
     let id_low = i32::from(reader.read_u8()?);
     let object_type = reader.read_u8()?;
     reader.skip(12 + 8 + 12); // Unknowns, null, first position.
-    let native = IVec3::new(reader.read_i32()?, reader.read_i32()?, reader.read_i32()?);
+    let position = IVec3::new(reader.read_i32()?, reader.read_i32()?, reader.read_i32()?);
     reader.skip(4);
-    let rotation = f32::from(reader.read_i16()?);
+    let rotation = i32::from(reader.read_i16()?);
     reader.seek(start + MODEL_RECORD_SIZE);
     let model_id = u32::try_from(id_high * 100 + id_low)
         .map_err(|_| Arena2Error::format(format!("invalid model id {id_high}{id_low:02}")))?;
-    Ok(ModelRecord { model_id, object_type, native, rotation })
+    Ok(RmbModelRecord { model_id, object_type, position, rotation: IVec3::new(0, rotation, 0), scale: None })
 }
 
 /// Reads one flat (or person) record: its texture, stored position, faction and flags.
-fn read_flat_record(reader: &mut ByteReader<'_>) -> Arena2Result<FlatRecord> {
+fn read_flat_record(reader: &mut ByteReader<'_>) -> Arena2Result<RmbFlatRecord> {
     let start = reader.position();
-    let native = IVec3::new(reader.read_i32()?, reader.read_i32()?, reader.read_i32()?);
+    let position = IVec3::new(reader.read_i32()?, reader.read_i32()?, reader.read_i32()?);
     let texture = TextureKey::from_bitfield(reader.read_u16()?);
     let faction_id = reader.read_i16()? as u16;
     let flags = reader.read_u8()?;
     reader.seek(start + FLAT_RECORD_SIZE);
-    Ok(FlatRecord { texture, native, faction_id, flags, offset: start as u32 })
+    Ok(RmbFlatRecord { record_offset: start as u32, position, texture, faction_id, flags })
 }
 
 #[cfg(test)]
@@ -621,14 +842,14 @@ mod tests {
         // The building is a quarter turn round (512 units = 90°); its model sits 40 units east of it.
         let building = block.models[0];
         assert_eq!(building.model_id, 507);
-        assert!((building.yaw_degrees + 90.0).abs() < 0.01);
+        assert!((building.rotation_degrees.y + 90.0).abs() < 0.01);
         let expected = Vec3::new(1000.0, 0.0, 3000.0) * WORLD_SCALE
             + Quat::from_rotation_y((-90.0f32).to_radians()) * (Vec3::new(40.0, 80.0, 0.0) * WORLD_SCALE);
         assert!(building.position.distance(expected) < 0.001, "{:?}", building.position);
 
         let prop = block.models[1];
         assert_eq!(prop.model_id, 41011);
-        assert!((prop.yaw_degrees + 180.0).abs() < 0.01);
+        assert!((prop.rotation_degrees.y + 180.0).abs() < 0.01);
         assert!(prop.position.distance(Vec3::new(0.0, -4.0, 4096.0) * WORLD_SCALE) < 0.001);
 
         // The building's flat, the loose start marker, then the scenery.

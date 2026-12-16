@@ -210,6 +210,38 @@ pub struct LocationBuilding {
     pub quality: u8,
 }
 
+/// What `MAPS.BSA` stores of where a location is, besides its map pixel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoredPlace {
+    pub longitude: i32,
+    pub latitude: i32,
+    pub key: u32,
+    /// World position, in native units, from the location's record.
+    pub world_x: i32,
+    pub world_y: i32,
+}
+
+impl LocationDefinition {
+    /// What a location taking this one's place keeps of it: its index, ids
+    /// and position. (A location with a dungeon has the dungeon's record too:
+    /// see [`DungeonDefinition::classic`].)
+    pub fn classic(&self) -> ClassicLocation {
+        ClassicLocation {
+            location_index: self.index_in_region,
+            map_id: self.map_id,
+            longitude: self.stored.longitude,
+            latitude: self.stored.latitude,
+            discovered: self.discovered,
+            key: self.stored.key,
+            location_id: self.location_id,
+            dungeon_location_id: 0,
+            world_x: self.stored.world_x,
+            world_y: self.stored.world_y,
+            dungeon_music_seed: 0,
+        }
+    }
+}
+
 /// A location of the world as `MAPS.BSA` defines it: a town, home, temple,
 /// tavern or dungeon entrance, with the RMB blocks that stand above ground.
 #[derive(Debug, Clone)]
@@ -234,6 +266,8 @@ pub struct LocationDefinition {
     pub exterior: LocationExterior,
     /// Whether a dungeon lies under the location.
     pub has_dungeon: bool,
+    /// What else `MAPS.BSA` stores of where it is, which a location taking its place keeps.
+    pub stored: StoredPlace,
     /// Whether the travel map shows the location from the start.
     pub discovered: bool,
 }
@@ -347,6 +381,13 @@ fn read_region_locations(
                 exterior: read_exterior(items, location_start)?,
                 has_dungeon: with_dungeon.contains(&location_id),
                 discovered: entry.discovered,
+                stored: StoredPlace {
+                    longitude: entry.longitude,
+                    latitude: entry.latitude,
+                    key: entry.key,
+                    world_x: ByteReader::at(items, header + LOCATION_X_OFFSET).read_i32()?,
+                    world_y: ByteReader::at(items, header + LOCATION_Y_OFFSET).read_i32()?,
+                },
             })
         };
         match read() {

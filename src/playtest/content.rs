@@ -86,6 +86,7 @@ fn with_manifest(
         files,
         copied_files,
         dungeons: Vec::new(),
+        settlements: Vec::new(),
         cells: Vec::new(),
     })
 }
@@ -206,6 +207,7 @@ mod tests {
             ],
             copied_files: Vec::new(),
             dungeons: Vec::new(),
+            settlements: Vec::new(),
             cells: Vec::new(),
         };
         let content = of_export(export).expect("a script needs a .dfmod");
@@ -223,6 +225,7 @@ mod tests {
             files: vec![ExportedFile { path: "WorldData/a.json".to_string(), contents: String::new() }],
             copied_files: Vec::new(),
             dungeons: Vec::new(),
+            settlements: Vec::new(),
             cells: Vec::new(),
         };
         assert!(of_export(export).is_none());

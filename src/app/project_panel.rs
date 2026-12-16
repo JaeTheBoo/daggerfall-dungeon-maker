@@ -1,23 +1,26 @@
 //! The project panel: every room and dungeon that can be opened.
 //!
-//! A toggle at the very top chooses between **Dungeons** and **Settlements**.
-//! For dungeons, a switch below shows either **Dungeons** or **Cells**
-//! (rooms), and a toggle shows or hides Daggerfall's own. For settlements, it
-//! shows **Settlements** (every location of the world: towns, homes,
-//! temples, dungeon entrances…, by region and type), **Cells** (the outdoor
-//! cells, RMB blocks, they are built from, by kind) or **Interiors** (the
-//! insides of the cells' buildings, by type and cell kind); these are
-//! Daggerfall's own and open read-only. The **Daggerfall** list holds the
-//! game's own dungeons (grouped by region) or rooms; they open read-only.
-//! Below it are the project's own: loose at the top level, or in folders the
-//! user creates (folders show in both, with what they hold of each kind).
+//! At the very top, a switch shows or hides Daggerfall's own items, and a
+//! toggle below it chooses between **Dungeons** and **Settlements**. For
+//! dungeons, a choice below shows either **Dungeons** or **Cells** (rooms).
+//! For settlements, it shows **Settlements** (every location of the world:
+//! towns, homes, temples, dungeon entrances…, by region and type), **Cells**
+//! (the outdoor cells, RMB blocks, they are built from, by kind) or
+//! **Interiors** (the insides of the cells' buildings, by type and cell
+//! kind). With the switch on, Daggerfall's own are listed first (dungeons by
+//! region, settlements by region and type); they open read-only. Below them
+//! are the project's own dungeons, cells, settlements and outdoor cells: loose at the top
+//! level, or in folders the user creates (folders show in every section,
+//! with what they hold of its kind). Interiors are only Daggerfall's.
 //! Right-clicking an entry offers what can be done with it.
 //!
 //! Entries can also be dragged: onto a folder to move them into it, onto an
 //! entry to place them just before it, or onto the space below the list to move
 //! them to the top level. Dragging a Daggerfall room or dungeon into the project
-//! adds a copy there. A cell (the project's or Daggerfall's) can also be dragged
-//! into the dungeon view, which adds it to the open dungeon.
+//! adds a copy there, and so does dragging one of Daggerfall's settlements or
+//! outdoor cells. A cell (the project's or Daggerfall's) can also be dragged
+//! into the dungeon view, which adds it to the open dungeon, and an outdoor cell
+//! onto a square of a project settlement shown in the settlement view.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -165,6 +168,8 @@ impl PanelSection {
         match entry {
             ProjectEntry::Room(_) => Some(Self::Cells),
             ProjectEntry::Dungeon(_) => Some(Self::Dungeons),
+            ProjectEntry::Settlement(_) => Some(Self::Settlements),
+            ProjectEntry::OutdoorCell(_) => Some(Self::OutdoorCells),
             ProjectEntry::Folder(_) => None,
         }
     }
@@ -299,6 +304,11 @@ impl ProjectPanel {
         self.outdoor_usage = usage;
     }
 
+    /// The buildings with an inside listed under Interiors, with their types.
+    pub fn interiors(&self) -> &[(InteriorKey, u8)] {
+        &self.interiors
+    }
+
     /// Sets the buildings with an inside listed under Interiors, with their types.
     pub fn set_interiors(&mut self, interiors: Vec<(InteriorKey, u8)>) {
         let mut types: Vec<u8> = interiors.iter().map(|(_, building_type)| *building_type).collect();
@@ -340,7 +350,10 @@ impl ProjectPanel {
             PanelSection::Cells => self.room_names.iter().any(|block| {
                 block.eq_ignore_ascii_case(name) || block.trim_end_matches(".RDB").eq_ignore_ascii_case(name)
             }),
-            PanelSection::Settlements | PanelSection::OutdoorCells | PanelSection::Interiors => false,
+            PanelSection::OutdoorCells => self.outdoor_cells.iter().any(|block| {
+                block.eq_ignore_ascii_case(name) || block.trim_end_matches(".RMB").eq_ignore_ascii_case(name)
+            }),
+            PanelSection::Settlements | PanelSection::Interiors => false,
         };
         let kind = match self.view.section {
             PanelSection::Dungeons => "dungeon",
@@ -392,71 +405,43 @@ impl ProjectPanel {
         }
 
         egui::SidePanel::left("project_panel").resizable(true).default_width(250.0).show(context, |ui| {
-            let outdoor = self.view.section.is_outdoor();
             ui.horizontal(|ui| {
                 ui.heading(project_title);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !outdoor
+                    if self.view.section != PanelSection::Interiors
                         && ui.button("New folder").on_hover_text("Add a folder for organising the project").clicked()
                     {
                         changes.push(TreeChange::NewFolder(None));
                     }
                 });
             });
+            self.show_daggerfall_toggle(ui);
             self.show_mode_toggle(ui);
-            if self.view.section.is_outdoor() {
-                self.show_outdoor(ui, custom_names, opened, &mut action);
-                return;
-            }
-            ui.horizontal(|ui| {
-                for (section, name, hover) in [
-                    (PanelSection::Dungeons, "Dungeons", "List dungeons"),
-                    (PanelSection::Cells, "Cells", "List cells (the blocks dungeons are built from)"),
-                ] {
-                    let selected = self.view.section == section;
-                    let text = egui::RichText::new(name).strong();
-                    if ui.selectable_label(selected, text).on_hover_text(hover).clicked() {
-                        self.view.section = section;
+            self.show_section_choice(ui);
+            let kind = match self.view.section {
+                PanelSection::Dungeons => Some("dungeon"),
+                PanelSection::Cells => Some("cell"),
+                PanelSection::Settlements => Some("settlement"),
+                PanelSection::OutdoorCells => Some("outdoor cell"),
+                PanelSection::Interiors => None,
+            };
+            match kind {
+                Some(kind) => {
+                    if let Some(id) = self.show_search_and_create(ui, project, kind) {
+                        action = Some(PanelAction::Created(id));
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let hover = "Show or hide Daggerfall's own dungeons and cells above your project's";
-                    toggle_switch(ui, &mut self.view.show_daggerfall).on_hover_text(hover);
-                    ui.label("Daggerfall").on_hover_text(hover);
-                });
-            });
-            let (hint, kind) = match self.view.section {
-                PanelSection::Dungeons => ("Search, or name a new dungeon", "dungeon"),
-                _ => ("Search, or name a new cell", "cell"),
-            };
-            ui.horizontal(|ui| {
-                // The + button sits at the right; the search field takes the rest of the row.
-                let button_width = ui.spacing().interact_size.y + ui.spacing().button_padding.x;
-                let field_width = ui.available_width() - button_width - ui.spacing().item_spacing.x;
-                // An exact size, so the field never widens the panel.
-                let field = ui.add_sized(
-                    [field_width.max(40.0), ui.spacing().interact_size.y],
-                    egui::TextEdit::singleline(&mut self.search_text).hint_text(hint),
-                );
-                let name = self.search_text.trim().to_string();
-                let problem = self.new_item_problem(project, &name);
-                let can_create = !name.is_empty() && problem.is_none();
-                let button = ui
-                    .add_enabled(can_create, egui::Button::new(egui::RichText::new("+").strong()))
-                    .on_hover_text(format!("Create an empty {kind} called \"{name}\" (or press Enter)"))
-                    .on_disabled_hover_text(
-                        problem.unwrap_or_else(|| format!("Type a name to create an empty {kind} with it")),
-                    );
-                let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if can_create && (button.clicked() || entered) {
-                    let id = match self.view.section {
-                        PanelSection::Dungeons => project.add_empty_dungeon(&name),
-                        _ => project.add_empty_room(&name),
+                None => {
+                    let hint = match self.view.section {
+                        PanelSection::Interiors => "Search by cell, building type or cell kind",
+                        _ => "Search by cell, kind or your name",
                     };
-                    self.search_text.clear();
-                    action = Some(PanelAction::Created(id));
+                    ui.add_sized(
+                        [ui.available_width(), ui.spacing().interact_size.y],
+                        egui::TextEdit::singleline(&mut self.search_text).hint_text(hint),
+                    );
                 }
-            });
+            }
             ui.separator();
 
             let search = self.search_text.trim().to_lowercase();
@@ -465,7 +450,24 @@ impl ProjectPanel {
                 ui,
                 |ui| {
                     if self.view.show_daggerfall {
-                        self.show_daggerfall_list(ui, section, &search, custom_names, opened, &mut action);
+                        if section.is_outdoor() {
+                            self.show_outdoor_list(ui, &search, custom_names, opened, &mut action);
+                        } else {
+                            self.show_daggerfall_list(ui, section, &search, custom_names, opened, &mut action);
+                        }
+                    }
+                    // Interiors are only Daggerfall's own.
+                    if section == PanelSection::Interiors {
+                        if !self.view.show_daggerfall {
+                            ui.label(
+                                egui::RichText::new(
+                                    "The insides of buildings are Daggerfall's own: turn on Daggerfall above \
+                                     to list them.",
+                                )
+                                .weak(),
+                            );
+                        }
+                        return;
                     }
                     let folders = project.folders();
                     let context = TreeContext { search: &search, section, opened, folders: &folders, project };
@@ -482,6 +484,13 @@ impl ProjectPanel {
                         let hint = match section {
                             PanelSection::Dungeons => {
                                 "Your dungeons appear here. Change one of Daggerfall's dungeons to make a copy."
+                            }
+                            PanelSection::Settlements => {
+                                "Your settlements appear here. Name a new one above, or change one of \
+                                 Daggerfall's settlements to make a copy."
+                            }
+                            PanelSection::OutdoorCells => {
+                                "Your outdoor cells appear here. Name a new one above, or change one of \n                                 Daggerfall's outdoor cells to make a copy."
                             }
                             _ => "Your cells appear here. Change one of Daggerfall's cells to make a copy.",
                         };
@@ -503,9 +512,13 @@ impl ProjectPanel {
             );
         });
 
-        show_drag_preview(context, project, &self.dungeons);
+        show_drag_preview(context, project, &self.dungeons, &self.locations);
         for change in changes {
             if let TreeChange::Drop(DragPayload::Daggerfall(item), target) = change {
+                // A building is dropped on an outdoor cell in the view, not copied into the project.
+                if matches!(item, OpenedItem::DaggerfallInterior(_)) {
+                    continue;
+                }
                 let folder = match target {
                     DropTarget::Into(folder) => folder,
                     DropTarget::Before(entry) => project.parent_of(entry).flatten(),
@@ -576,33 +589,45 @@ impl ProjectPanel {
         });
     }
 
-    /// Draws the settlements' side of the panel: the Settlements and Cells
-    /// sections, a search field and Daggerfall's settlements or outdoor cells.
-    fn show_outdoor(
-        &mut self,
-        ui: &mut egui::Ui,
-        custom_names: &CustomNames,
-        opened: Option<&OpenedItem>,
-        action: &mut Option<PanelAction>,
-    ) {
+    /// Draws the switch above the panel's two halves that shows or hides
+    /// Daggerfall's own items, for dungeons and settlements alike.
+    fn show_daggerfall_toggle(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (section, name, hover) in [
+            let hover = "Show or hide Daggerfall's own dungeons, settlements and cells above your project's";
+            toggle_switch(ui, &mut self.view.show_daggerfall).on_hover_text(hover);
+            ui.label("Daggerfall's own").on_hover_text(hover);
+        });
+    }
+
+    /// Draws the choice of what the half shown lists: dungeons or cells, or
+    /// settlements, outdoor cells or interiors.
+    fn show_section_choice(&mut self, ui: &mut egui::Ui) {
+        let sections: &[(PanelSection, &str, &str)] = if self.view.section.is_outdoor() {
+            &[
                 (
                     PanelSection::Settlements,
                     "Settlements",
-                    "List every location of the world, by region and type",
+                    "List settlements: every location of the world, by region and type",
                 ),
                 (
                     PanelSection::OutdoorCells,
                     "Cells",
-                    "List the outdoor cells (RMB blocks) locations are built from",
+                    "List the outdoor cells (RMB blocks) settlements are built from",
                 ),
                 (
                     PanelSection::Interiors,
                     "Interiors",
                     "List the insides of the outdoor cells' buildings, by type and cell kind",
                 ),
-            ] {
+            ]
+        } else {
+            &[
+                (PanelSection::Dungeons, "Dungeons", "List dungeons"),
+                (PanelSection::Cells, "Cells", "List cells (the blocks dungeons are built from)"),
+            ]
+        };
+        ui.horizontal(|ui| {
+            for &(section, name, hover) in sections {
                 let selected = self.view.section == section;
                 let text = egui::RichText::new(name).strong();
                 if ui.selectable_label(selected, text).on_hover_text(hover).clicked() {
@@ -610,43 +635,76 @@ impl ProjectPanel {
                 }
             }
         });
-        let hint = match self.view.section {
-            PanelSection::Settlements => "Search by name, region or type",
-            PanelSection::Interiors => "Search by cell, building type or cell kind",
-            _ => "Search by cell, kind or your name",
-        };
-        ui.add_sized(
-            [ui.available_width(), ui.spacing().interact_size.y],
-            egui::TextEdit::singleline(&mut self.search_text).hint_text(hint),
-        );
-        ui.separator();
-        let search = self.search_text.trim().to_lowercase();
-        let section = self.view.section;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("project_panel_list", section)).show(
-            ui,
-            |ui| {
-                if self.locations.is_empty() && self.outdoor_cells.is_empty() {
-                    ui.label(
-                        egui::RichText::new("Choose your ARENA2 folder (with MAPS.BSA) to list the settlements.")
-                            .weak(),
-                    );
-                    return;
-                }
-                match section {
-                    PanelSection::Settlements => self.show_settlement_list(ui, &search, opened, action),
-                    PanelSection::Interiors => self.show_interior_list(ui, &search, custom_names, opened, action),
-                    _ => self.show_outdoor_cell_list(ui, &search, custom_names, opened, action),
-                }
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Daggerfall's settlements and outdoor cells open read-only. Your own are not supported yet.",
-                    )
-                    .weak()
-                    .small(),
+    }
+
+    /// Draws the search field with a **+** button that creates an empty
+    /// `kind` (dungeon, cell or settlement) called what is typed. Returns the
+    /// id of the item created, if one was.
+    fn show_search_and_create(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &mut Project,
+        kind: &str,
+    ) -> Option<ItemId> {
+        let hint = format!("Search, or name a new {kind}");
+        let mut created = None;
+        ui.horizontal(|ui| {
+            // The + button sits at the right; the search field takes the rest of the row.
+            let button_width = ui.spacing().interact_size.y + ui.spacing().button_padding.x;
+            let field_width = ui.available_width() - button_width - ui.spacing().item_spacing.x;
+            // An exact size, so the field never widens the panel.
+            let field = ui.add_sized(
+                [field_width.max(40.0), ui.spacing().interact_size.y],
+                egui::TextEdit::singleline(&mut self.search_text).hint_text(hint),
+            );
+            let name = self.search_text.trim().to_string();
+            let problem = self.new_item_problem(project, &name);
+            let can_create = !name.is_empty() && problem.is_none();
+            let button = ui
+                .add_enabled(can_create, egui::Button::new(egui::RichText::new("+").strong()))
+                .on_hover_text(format!("Create an empty {kind} called \"{name}\" (or press Enter)"))
+                .on_disabled_hover_text(
+                    problem.unwrap_or_else(|| format!("Type a name to create an empty {kind} with it")),
                 );
-            },
-        );
+            let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if can_create && (button.clicked() || entered) {
+                created = Some(match self.view.section {
+                    PanelSection::Dungeons => project.add_empty_dungeon(&name),
+                    PanelSection::Settlements => project.add_empty_settlement(&name),
+                    PanelSection::OutdoorCells => {
+                        project.add_outdoor_cell(&name, None, crate::arena2::RmbData::empty())
+                    }
+                    _ => project.add_empty_room(&name),
+                });
+                self.search_text.clear();
+            }
+        });
+        created
+    }
+
+    /// Draws Daggerfall's settlements, outdoor cells or interiors, as the section shown asks.
+    fn show_outdoor_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        search: &str,
+        custom_names: &CustomNames,
+        opened: Option<&OpenedItem>,
+        action: &mut Option<PanelAction>,
+    ) {
+        if self.locations.is_empty() && self.outdoor_cells.is_empty() {
+            ui.label(
+                egui::RichText::new(
+                    "Choose your ARENA2 folder (with MAPS.BSA) to list Daggerfall's settlements.",
+                )
+                .weak(),
+            );
+            return;
+        }
+        match self.view.section {
+            PanelSection::Settlements => self.show_settlement_list(ui, search, opened, action),
+            PanelSection::Interiors => self.show_interior_list(ui, search, custom_names, opened, action),
+            _ => self.show_outdoor_cell_list(ui, search, custom_names, opened, action),
+        }
     }
 
     /// Draws Daggerfall's locations: by region and type, or the matches of `search`.
@@ -1041,7 +1099,10 @@ impl ProjectPanel {
                     }
                 });
             }
-            ProjectEntry::Room(_) | ProjectEntry::Dungeon(_) => {
+            ProjectEntry::Room(_)
+            | ProjectEntry::Dungeon(_)
+            | ProjectEntry::Settlement(_)
+            | ProjectEntry::OutdoorCell(_) => {
                 let (kind, details) = match entry {
                     ProjectEntry::Room(room) => {
                         let mut details = room
@@ -1065,10 +1126,39 @@ impl ProjectPanel {
                         );
                         ("dungeon", details)
                     }
+                    ProjectEntry::Settlement(settlement) => {
+                        let kind = settlement.location.location_type.name();
+                        let place = match (&settlement.location.replaces, settlement.location.map_pixel) {
+                            (Some(replaced), _) => format!("replaces {}", replaced.label()),
+                            (None, Some(pixel)) => format!("at {pixel}"),
+                            (None, None) => "not placed yet".to_string(),
+                        };
+                        let details =
+                            format!("{kind} · {} × {} cells · {place}", settlement.width, settlement.height);
+                        ("settlement", details)
+                    }
+                    ProjectEntry::OutdoorCell(cell) => {
+                        let mut details = cell
+                            .based_on
+                            .as_deref()
+                            .map(|source| format!("Copy of {source} · "))
+                            .unwrap_or_default();
+                        details.push_str(&format!(
+                            "{} buildings · {}",
+                            cell.data.buildings.len(),
+                            cell.block_name()
+                        ));
+                        let users = context.project.settlements_using(id);
+                        if !users.is_empty() {
+                            details.push_str(&format!("\nUsed in {}", users.join(", ")));
+                        }
+                        ("outdoor cell", details)
+                    }
                     ProjectEntry::Folder(_) => unreachable!("folders are handled above"),
                 };
                 let item = OpenedItem::Project(id);
-                let is_dungeon = matches!(entry, ProjectEntry::Dungeon(_));
+                // Dungeons and settlements open with one click, as Daggerfall's do; cells with two.
+                let is_dungeon = matches!(entry, ProjectEntry::Dungeon(_) | ProjectEntry::Settlement(_));
                 let response = ui
                     .horizontal(|ui| {
                         let response = ui.selectable_label(context.opened == Some(&item), entry.name());
@@ -1156,7 +1246,7 @@ fn show_daggerfall_room(
 }
 
 /// Clicking opens a settlement, double-clicking an outdoor cell (`is_cell`);
-/// right-clicking offers to open it. They cannot be copied into the project yet.
+/// right-clicking offers to open it, and to copy a settlement or outdoor cell into the project.
 fn outdoor_item_interaction(
     response: &egui::Response,
     item: OpenedItem,
@@ -1164,12 +1254,27 @@ fn outdoor_item_interaction(
     opened: Option<&OpenedItem>,
     action: &mut Option<PanelAction>,
 ) {
-    if opens_item(response, !is_cell) && opened != Some(&item) {
+    // A settlement or outdoor cell can be dragged into the project to copy it, an
+    // outdoor cell onto a square of a project settlement shown in the view, and a
+    // building (an interior) onto a project outdoor cell shown there.
+    let response = match item {
+        OpenedItem::DaggerfallSettlement(_)
+        | OpenedItem::DaggerfallOutdoorCell(_)
+        | OpenedItem::DaggerfallInterior(_) => drag_source(response, DragPayload::Daggerfall(item.clone())),
+        _ => response.clone(),
+    };
+    if opens_item(&response, !is_cell) && opened != Some(&item) {
         *action = Some(PanelAction::Open(item.clone()));
     }
     response.context_menu(|ui| {
         if ui.button("Open (read-only)").clicked() {
             *action = Some(PanelAction::Open(item.clone()));
+            ui.close_menu();
+        }
+        if matches!(item, OpenedItem::DaggerfallSettlement(_) | OpenedItem::DaggerfallOutdoorCell(_))
+            && ui.button("Create a copy").on_hover_text("Add an editable copy to the project").clicked()
+        {
+            *action = Some(PanelAction::CopyFromDaggerfall { item: item.clone(), folder: None, open: true });
             ui.close_menu();
         }
     });
@@ -1354,7 +1459,12 @@ fn drop_target(
 }
 
 /// Shows the name of the dragged entry next to the pointer.
-fn show_drag_preview(context: &egui::Context, project: &Project, dungeons: &[DungeonDefinition]) {
+fn show_drag_preview(
+    context: &egui::Context,
+    project: &Project,
+    dungeons: &[DungeonDefinition],
+    locations: &[LocationDefinition],
+) {
     let Some(payload) = egui::DragAndDrop::payload::<DragPayload>(context) else { return };
     let Some(pointer) = context.pointer_interact_pos() else { return };
     let name = match &*payload {
@@ -1362,6 +1472,15 @@ fn show_drag_preview(context: &egui::Context, project: &Project, dungeons: &[Dun
         DragPayload::Daggerfall(OpenedItem::DaggerfallRoom(name)) => Some(format!("Copy of {name}")),
         DragPayload::Daggerfall(OpenedItem::DaggerfallDungeon(index)) => {
             dungeons.get(*index).map(|dungeon| format!("Copy of {}", dungeon.name))
+        }
+        DragPayload::Daggerfall(OpenedItem::DaggerfallSettlement(index)) => {
+            locations.get(*index).map(|location| format!("Copy of {}", location.name))
+        }
+        DragPayload::Daggerfall(OpenedItem::DaggerfallOutdoorCell(name)) => {
+            Some(format!("Copy of {name}, or drop it on a square of your settlement"))
+        }
+        DragPayload::Daggerfall(OpenedItem::DaggerfallInterior(key)) => {
+            Some(format!("{}: drop it on your outdoor cell to add the building", key.label()))
         }
         DragPayload::Daggerfall(_) => None,
     };
@@ -1447,6 +1566,7 @@ mod tests {
                 port_town: false,
             },
             has_dungeon: false,
+            stored: crate::arena2::StoredPlace::default(),
             discovered: false,
         };
         let locations: Arc<[LocationDefinition]> = Arc::new([

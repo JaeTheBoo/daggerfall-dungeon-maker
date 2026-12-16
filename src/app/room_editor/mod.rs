@@ -15,7 +15,7 @@
 //! cell they are in, as Daggerfall lists them ([`crate::scene::quarter_of`]).
 //! Objects join the quarter they are placed, pasted or moved into.
 
-mod asset_palette;
+pub(super) mod asset_palette;
 pub use asset_palette::CustomModelRequest;
 mod history;
 mod panels;

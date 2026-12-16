@@ -50,13 +50,23 @@ pub enum TestSubject {
         season: Season,
         spot: Vec2,
     },
+    /// A settlement of the project, with the climate and season it is drawn
+    /// in and the spot a test on its own starts at.
+    ProjectSettlement {
+        id: ItemId,
+        climate: u8,
+        season: Season,
+        spot: Vec2,
+    },
 }
 
 impl TestSubject {
     /// The season the game starts in: the one an outdoor view is drawn in.
     fn season(&self) -> Option<Season> {
         match self {
-            Self::Settlement { season, .. } | Self::OutdoorCell { season, .. } => Some(*season),
+            Self::Settlement { season, .. }
+            | Self::OutdoorCell { season, .. }
+            | Self::ProjectSettlement { season, .. } => Some(*season),
             _ => None,
         }
     }
@@ -192,6 +202,16 @@ impl DungeonMakerApp {
                     super::exterior_view::ExteriorSubject::Cell(block_name) => {
                         TestSubject::OutdoorCell { block_name: block_name.clone(), climate, season, spot }
                     }
+                    super::exterior_view::ExteriorSubject::Project(id) => {
+                        TestSubject::ProjectSettlement { id: *id, climate, season, spot }
+                    }
+                    // A project outdoor cell is tested as the game reads it: by its block name.
+                    super::exterior_view::ExteriorSubject::ProjectCell(id) => TestSubject::OutdoorCell {
+                        block_name: crate::project::outdoor_block_name(*id),
+                        climate,
+                        season,
+                        spot,
+                    },
                 })
             }
             _ => Err("Open a cell, dungeon or settlement to test it".to_string()),
@@ -230,6 +250,20 @@ impl DungeonMakerApp {
             }
             TestSubject::DungeonCell { name, .. } => (name.clone(), None),
             TestSubject::OutdoorCell { block_name, .. } => (block_name.clone(), None),
+            TestSubject::ProjectSettlement { id, .. } => match self.project.settlement(*id) {
+                Some(settlement) => {
+                    let placement = &settlement.location;
+                    let placed = placement.map_pixel.is_some() || placement.replaces.is_some();
+                    (
+                        settlement.name.clone(),
+                        (!placed).then(|| {
+                            "It is not placed on the world map yet (choose its spot with Map… in its properties)"
+                                .to_string()
+                        }),
+                    )
+                }
+                None => (String::new(), None),
+            },
         }
     }
 
@@ -335,6 +369,9 @@ impl DungeonMakerApp {
             }
             TestSubject::OutdoorCell { block_name, climate, spot, .. } => {
                 playtest::outdoor_cell(block_name, *climate, *spot, library)
+            }
+            TestSubject::ProjectSettlement { id, climate, spot, .. } => {
+                playtest::project_settlement(&self.project, *id, setting, *climate, *spot, library)
             }
         };
         let plan = plan.map(|plan| TestPlan { season: subject.season(), ..plan });

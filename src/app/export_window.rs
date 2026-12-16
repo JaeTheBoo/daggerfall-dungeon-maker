@@ -13,6 +13,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::arena2::Arena2Library;
+use crate::export::settlements::{check_settlements, SettlementCheck};
 use crate::export::unity::{
     default_build_project, editor_version, find_unity_editors, is_compatible_version, BuildEvent, BuildJob,
     BuildRequest, BuildTarget, UNITY_VERSION,
@@ -117,6 +118,8 @@ pub struct ExportWindow {
     pub settings: ExportSettings,
     /// The dungeons as last checked; `None` until checked.
     checks: Option<Vec<DungeonCheck>>,
+    /// The settlements as last checked, with the dungeons.
+    settlement_checks: Vec<SettlementCheck>,
     /// Placed dungeons the user unticked. (Placed dungeons are ticked unless
     /// unticked, so new ones are included; unplaced ones never are.)
     unticked: HashSet<ItemId>,
@@ -141,6 +144,7 @@ impl ExportWindow {
     /// Checks every project dungeon for export.
     pub fn run_checks(&mut self, project: &Project, library: &mut Arena2Library) {
         self.checks = Some(check_project(project, library));
+        self.settlement_checks = check_settlements(project, library);
     }
 
     /// Draws the window. Returns what the application should do.
@@ -191,7 +195,7 @@ impl ExportWindow {
         let selected = self.selected();
         let for_dfmod = self.settings.dfmod != DfmodBuild::None;
         let result = build_mod(project, library, &project.mod_details, project_title, &selected, for_dfmod);
-        self.checks = Some(check_project(project, library));
+        self.run_checks(project, library);
         let mod_files = match result {
             Ok(mod_files) => mod_files,
             Err(error) => {
@@ -210,8 +214,12 @@ impl ExportWindow {
         let count = |number: usize, one: &str, many: &str| {
             format!("{number} {}", if number == 1 { one } else { many })
         };
+        let settlements = match mod_files.settlements.len() {
+            0 => String::new(),
+            number => format!(", {}", count(number, "settlement", "settlements")),
+        };
         let summary = format!(
-            "Exported {} and {} as \"{}\".",
+            "Exported {}{settlements} and {} as \"{}\".",
             count(mod_files.dungeons.len(), "dungeon", "dungeons"),
             count(mod_files.cells.len(), "new cell", "new cells"),
             mod_files.title,
@@ -239,13 +247,14 @@ impl ExportWindow {
         self.outcome = Some(Outcome::Building(vec!["Files written.".to_string()]));
     }
 
-    /// The dungeons ticked for export: placed ones the user has not unticked.
+    /// The dungeons and settlements ticked for export: placed ones the user has not unticked.
     fn selected(&self) -> Vec<ItemId> {
-        self.checks
-            .iter()
-            .flatten()
-            .filter(|check| check.placed && !self.unticked.contains(&check.id))
-            .map(|check| check.id)
+        let dungeons = self.checks.iter().flatten().map(|check| (check.placed, check.id));
+        let settlements = self.settlement_checks.iter().map(|check| (check.placed, check.id));
+        dungeons
+            .chain(settlements)
+            .filter(|(placed, id)| *placed && !self.unticked.contains(id))
+            .map(|(_, id)| id)
             .collect()
     }
 
@@ -374,6 +383,20 @@ impl ExportWindow {
                 }
             },
         );
+        if !self.settlement_checks.is_empty() {
+            ui.add_space(6.0);
+            ui.heading("Settlements");
+            let unticked = &mut self.unticked;
+            let checks = &self.settlement_checks;
+            egui::ScrollArea::vertical()
+                .id_salt("export_settlements")
+                .max_height(SCROLLING_LIST_HEIGHT)
+                .show(ui, |ui| {
+                    for check in checks {
+                        show_settlement_row(ui, unticked, check);
+                    }
+                });
+        }
         check_again
     }
 
@@ -411,6 +434,13 @@ impl ExportWindow {
             .iter()
             .flatten()
             .filter(|check| check.custom_models > 0 && selected.contains(&check.id))
+            .map(|check| check.name.clone())
+            .collect();
+        // And settlements with shaped land, which only a .dfmod's script shapes.
+        let shaped_land: Vec<String> = self
+            .settlement_checks
+            .iter()
+            .filter(|check| check.shaped_land && selected.contains(&check.id))
             .map(|check| check.name.clone())
             .collect();
         let settings = &mut self.settings;
@@ -476,6 +506,16 @@ impl ExportWindow {
                         "⚠ Custom models are not supported in loose files: {} will be missing them in the game. \
                          Build a .dfmod with Unity to take your models into the game.",
                         custom_models.join(", ")
+                    ))
+                    .color(ui.visuals().warn_fg_color),
+                );
+            }
+            if !shaped_land.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "⚠ Shaped land does not work in loose files: {} will stand on the land as the game makes \
+                         it, flat under the town. Build a .dfmod with Unity to shape the land.",
+                        shaped_land.join(", ")
                     ))
                     .color(ui.visuals().warn_fg_color),
                 );
@@ -576,11 +616,24 @@ impl ExportWindow {
             reasons.push("Choose the folder to export into".to_string());
         }
         let selected = self.selected();
-        let chosen: Vec<&DungeonCheck> = checks.iter().filter(|check| selected.contains(&check.id)).collect();
-        if chosen.iter().any(|check| !check.is_ready()) {
-            reasons.push("Fix the problems listed under the ticked dungeons, or untick them".to_string());
+        let chosen: Vec<bool> = checks
+            .iter()
+            .filter(|check| selected.contains(&check.id))
+            .map(DungeonCheck::is_ready)
+            .chain(
+                self.settlement_checks
+                    .iter()
+                    .filter(|check| selected.contains(&check.id))
+                    .map(SettlementCheck::is_ready),
+            )
+            .collect();
+        if chosen.iter().any(|ready| !ready) {
+            reasons.push(
+                "Fix the problems listed under the ticked dungeons and settlements, or untick them"
+                    .to_string(),
+            );
         } else if chosen.is_empty() && self.checks.is_some() {
-            reasons.push("Tick at least one dungeon placed on the world map".to_string());
+            reasons.push("Tick at least one dungeon or settlement placed on the world map".to_string());
         }
         if self.settings.dfmod == DfmodBuild::Unity && !Path::new(self.settings.unity_editor.trim()).is_file()
         {
@@ -643,6 +696,51 @@ impl ExportWindow {
 }
 
 /// Asks for a folder, starting at `current` when it exists.
+/// One settlement of the export's list: a tick box (for placed ones), what
+/// stops it being exported and what the game does differently.
+fn show_settlement_row(ui: &mut egui::Ui, unticked: &mut HashSet<ItemId>, check: &SettlementCheck) {
+    let mut ticked = check.placed && !unticked.contains(&check.id);
+    ui.horizontal_wrapped(|ui| {
+        let response = ui
+            .add_enabled(check.placed, egui::Checkbox::new(&mut ticked, &check.name))
+            .on_hover_text("Include this settlement in the mod")
+            .on_disabled_hover_text(
+                "Only settlements placed on the world map can be exported. Place it with Map… in the \
+                 settlement's properties first.",
+            );
+        if response.changed() {
+            if ticked {
+                unticked.remove(&check.id);
+            } else {
+                unticked.insert(check.id);
+            }
+        }
+        let state = match (check.placed, ticked, check.problems.is_empty()) {
+            (false, ..) => "not placed on the world map",
+            (true, false, _) => "left out",
+            (true, true, true) => "ready",
+            (true, true, false) => "",
+        };
+        if !state.is_empty() {
+            ui.label(egui::RichText::new(state).weak());
+        }
+    });
+    if ticked {
+        let bad = egui::Color32::from_rgb(230, 90, 80);
+        for problem in &check.problems {
+            ui.label(egui::RichText::new(format!("      {problem}")).color(bad));
+        }
+        for note in &check.notes {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("      ⚠ {note}")).color(ui.visuals().warn_fg_color),
+                )
+                .wrap(),
+            );
+        }
+    }
+}
+
 fn pick_folder(title: &str, current: &str) -> Option<PathBuf> {
     let mut dialog = rfd::FileDialog::new().set_title(title);
     let current = Path::new(current.trim());
