@@ -23,13 +23,19 @@ mod dungeon_view;
 mod entrance_picker;
 mod export_window;
 mod exterior_view;
+#[cfg(test)]
+mod headless;
 mod interior_view;
 mod kept_texture;
 mod mod_import_window;
 mod playtest_ui;
+mod project_files_window;
 mod project_panel;
+mod random_dungeon_window;
 mod room_browser;
 mod room_editor;
+mod tick_list;
+mod view_options;
 mod viewport_tools;
 mod world_map;
 
@@ -46,6 +52,7 @@ use crate::catalog::AssetCatalog;
 use crate::connectors::OpeningsLeftOpen;
 use crate::custom_models::CustomModelLibrary;
 use crate::custom_names::CustomNames;
+use crate::doorways::{CellDoorways, PlacedDoorways};
 use crate::dungeon_textures::{DungeonIdentity, TextureMode, TextureSetting};
 use crate::prefabs::PrefabLibrary;
 use crate::project::{
@@ -64,10 +71,14 @@ use export_window::{ExportRequest, ExportWindow};
 use exterior_view::{ExteriorDetails, ExteriorOpen, ExteriorSubject, ExteriorView};
 use interior_view::{BuildingPlace, InteriorKey, InteriorOpen, InteriorUse, InteriorView};
 use project_panel::{OpenedItem, PanelAction, ProjectPanel};
+use random_dungeon_window::RandomDungeonWindow;
 use room_browser::RoomBrowser;
 use room_editor::{ContextCell, ContextDoors, DungeonContext, RoomEditor, UsedInEntry};
+use view_options::ViewOptions;
 use viewport_tools::EditorResources;
 
+/// Storage key for how the views draw (the View menus' choices).
+const VIEW_OPTIONS_STORAGE_KEY: &str = "view_options";
 /// Storage key under which the chosen ARENA2 folder is remembered between runs.
 const ARENA2_FOLDER_STORAGE_KEY: &str = "arena2_folder";
 /// Storage key under which the user's room and model names are saved.
@@ -305,8 +316,12 @@ pub struct DungeonMakerApp {
     custom_models: CustomModelLibrary,
     /// Images imported from Daggerfall Unity mods, for archives Daggerfall does not have.
     imported_images: crate::imported_images::ImportedImages,
-    /// A Daggerfall Unity mod being imported (File > Import Daggerfall Unity mod…).
+    /// A Daggerfall Unity mod being imported (Import > Import Daggerfall Unity mod…).
     mod_import: Option<Box<mod_import_window::ModImportWindow>>,
+    /// The window choosing what to export, while open (File > Export Project Files…).
+    files_export: Option<Box<project_files_window::ProjectFilesWindow>>,
+    /// Exported project files being imported (Import > Import Project Files…).
+    files_import: Option<Box<project_files_window::ProjectFilesWindow>>,
     /// The Blender program the user chose to convert `.blend` files with,
     /// saved with the settings; `None` to look for Blender where it is
     /// usually installed.
@@ -332,6 +347,8 @@ pub struct DungeonMakerApp {
     arena2_prompt: Arena2Prompt,
     room_browser: RoomBrowser,
     dungeon_browser: DungeonBrowser,
+    /// The window for a random dungeon, while it is open.
+    random_dungeon_window: Option<RandomDungeonWindow>,
     project_panel: ProjectPanel,
     export_window: ExportWindow,
     /// Testing in Daggerfall Unity: the Test button's questions, the test
@@ -355,6 +372,8 @@ pub struct DungeonMakerApp {
     window_title: String,
     /// Which textures dungeons are drawn with (View > Dungeon textures), saved with the settings.
     texture_setting: TextureSetting,
+    /// How the views draw (the View menus' choices), saved with the settings.
+    view_options: ViewOptions,
     /// The texture mode in Daggerfall Unity's own settings, read at startup.
     game_texture_mode: Option<TextureMode>,
     /// The location ids an export gives the project's new dungeons, with what
@@ -447,6 +466,8 @@ impl DungeonMakerApp {
             custom_models,
             imported_images,
             mod_import: None,
+            files_export: None,
+            files_import: None,
             blender_program: stored_string(BLENDER_STORAGE_KEY)
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from),
@@ -462,6 +483,7 @@ impl DungeonMakerApp {
             arena2_prompt: Arena2Prompt::new(true, saved_folder.as_deref()),
             room_browser: RoomBrowser::default(),
             dungeon_browser: DungeonBrowser::default(),
+            random_dungeon_window: None,
             project_panel,
             export_window,
             playtest: Default::default(),
@@ -480,6 +502,10 @@ impl DungeonMakerApp {
             texture_setting: creation_context
                 .storage
                 .and_then(|storage| eframe::get_value(storage, DUNGEON_TEXTURES_STORAGE_KEY))
+                .unwrap_or_default(),
+            view_options: creation_context
+                .storage
+                .and_then(|storage| eframe::get_value(storage, VIEW_OPTIONS_STORAGE_KEY))
                 .unwrap_or_default(),
             game_texture_mode: crate::dungeon_textures::game_texture_mode(),
             new_location_ids: None,
@@ -698,37 +724,165 @@ impl DungeonMakerApp {
                         images: &mut self.imported_images,
                     },
                 );
-                for model in &report.models {
-                    self.refresh_custom_model(model);
-                    self.custom_names.set_model_name(model.id, &model.name);
-                }
-                // The project's outdoor cells are read from the game data by their names.
-                self.register_project_cells();
-                self.catalog.add_imported_flats(
-                    self.imported_images.images().iter().map(|(&key, image)| (key, image.source.as_str())),
-                );
-                self.status_message =
-                    format!("Brought in from {}: {}", window.archive.title, report.summary());
-                let mut messages = Vec::new();
-                if !report.problems.is_empty() {
-                    messages.push(format!(
-                        "Some of {} could not be brought in:\n{}",
-                        window.archive.title,
-                        report.problems.join("\n")
-                    ));
-                }
-                if !report.notes.is_empty() {
-                    messages.push(format!("To look at:\n{}", report.notes.join("\n")));
-                }
-                if !messages.is_empty() {
-                    self.error_message = Some(format!(
-                        "Brought in {} from {}.\n\n{}",
-                        report.summary(),
-                        window.archive.title,
-                        messages.join("\n\n")
-                    ));
+                self.report_import(&window.archive.title, &report);
+            }
+        }
+    }
+
+    /// Shows what an import from `title` (a mod, or exported project files)
+    /// brought in, and says what could not be.
+    fn report_import(&mut self, title: &str, report: &crate::dfmod::import::ImportReport) {
+        for model in &report.models {
+            self.refresh_custom_model(model);
+            self.custom_names.set_model_name(model.id, &model.name);
+        }
+        // The project's outdoor cells are read from the game data by their names.
+        self.register_project_cells();
+        self.catalog.add_imported_flats(
+            self.imported_images.images().iter().map(|(&key, image)| (key, image.source.as_str())),
+        );
+        self.status_message = format!("Brought in from {title}: {}", report.summary());
+        let mut messages = Vec::new();
+        if !report.problems.is_empty() {
+            messages
+                .push(format!("Some of {title} could not be brought in:\n{}", report.problems.join("\n")));
+        }
+        if !report.notes.is_empty() {
+            messages.push(format!("To look at:\n{}", report.notes.join("\n")));
+        }
+        if !messages.is_empty() {
+            self.error_message =
+                Some(format!("Brought in {} from {title}.\n\n{}", report.summary(), messages.join("\n\n")));
+        }
+    }
+
+    /// What of the project can be exported to a file, as it is now.
+    fn files_listing(&mut self) -> crate::project_files::Listing {
+        // Edits in the open cell or dungeon count.
+        self.store_workspace_changes();
+        let names = &self.custom_names;
+        crate::project_files::Listing::of_project(
+            &self.project,
+            &self.custom_models,
+            &|id| names.model_name(id).map(str::to_string),
+            self.library.as_ref(),
+        )
+    }
+
+    /// Opens the window to choose what of the project to export, with what is open ticked.
+    fn open_files_export(&mut self) {
+        use crate::project_files::ItemKey;
+        let listing = self.files_listing();
+        let open: Vec<ItemKey> = self
+            .opened_project_item()
+            .into_iter()
+            .flat_map(|id| {
+                [
+                    ItemKey::Dungeon(id),
+                    ItemKey::DungeonCell(id),
+                    ItemKey::Settlement(id),
+                    ItemKey::OutdoorCell(id),
+                ]
+            })
+            .collect();
+        self.files_export =
+            Some(Box::new(project_files_window::ProjectFilesWindow::to_export(listing, &open)));
+    }
+
+    /// Asks for a file of exported project files and opens the window to
+    /// choose what of it to bring into the project.
+    fn choose_files_to_import(&mut self) {
+        let dialog = rfd::FileDialog::new()
+            .set_title("Import Project Files")
+            .add_filter("Daggerfall Dungeon Maker project files", &[PROJECT_FILE_EXTENSION]);
+        if let Some(path) = dialog.pick_file() {
+            self.open_files_to_import(&path);
+        }
+    }
+
+    /// Reads and checks the exported project files at `path`, and opens the
+    /// window to choose what of them to bring into the project.
+    fn open_files_to_import(&mut self, path: &Path) {
+        if !self.can_open_dungeons() {
+            self.error_message = Some(
+                "Choose your ARENA2 folder first: what project files hold is placed with the game data."
+                    .into(),
+            );
+            return;
+        }
+        match crate::project_files::ProjectFiles::read(path) {
+            Ok(files) => {
+                self.status_message = format!("Checked {}: choose what to bring in", files.title());
+                self.files_import =
+                    Some(Box::new(project_files_window::ProjectFilesWindow::to_import(files)));
+            }
+            Err(error) => {
+                self.error_message = Some(format!("Could not import '{}': {error}", path.display()));
+            }
+        }
+    }
+
+    /// Draws the windows exporting and importing project files, and does what was chosen in them.
+    fn show_project_files(&mut self, context: &egui::Context) {
+        use project_files_window::FilesAction;
+        if let Some(mut window) = self.files_export.take() {
+            match window.show(context, &self.imported_images) {
+                Some(FilesAction::Close) => {}
+                done => {
+                    if done.is_some() {
+                        self.export_files(&mut window);
+                    }
+                    self.files_export = Some(window);
                 }
             }
+        }
+        if let Some(window) = self.files_import.take() {
+            let mut window = window;
+            match window.show(context, &self.imported_images) {
+                None => self.files_import = Some(window),
+                Some(FilesAction::Close) => {}
+                Some(FilesAction::Go) => {
+                    let (Some(library), Some(files)) = (self.library.as_mut(), window.files()) else {
+                        return;
+                    };
+                    let (listing, ticked) = window.choice();
+                    let targets = crate::dfmod::import::ImportTargets {
+                        project: &mut self.project,
+                        library,
+                        models: &mut self.custom_models,
+                        images: &mut self.imported_images,
+                    };
+                    let report = files.import(listing, ticked, targets);
+                    self.report_import(&files.title(), &report);
+                }
+            }
+        }
+    }
+
+    /// Asks for a file, and exports what is ticked in `window` to it.
+    fn export_files(&mut self, window: &mut project_files_window::ProjectFilesWindow) {
+        // The project may have changed since the window opened.
+        window.refresh(self.files_listing());
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export Project Files")
+            .add_filter("Daggerfall Dungeon Maker project files", &[PROJECT_FILE_EXTENSION])
+            .set_file_name(format!("{} files.{PROJECT_FILE_EXTENSION}", self.project_title()));
+        if let Some(folder) = self.project_path.as_deref().and_then(Path::parent) {
+            dialog = dialog.set_directory(folder);
+        }
+        let Some(path) = dialog.save_file().map(with_project_extension) else { return };
+        let sources = crate::project_files::ExportSources {
+            project: &self.project,
+            models: &self.custom_models,
+            images: window.with_images().then_some(&self.imported_images),
+        };
+        let (listing, ticked) = window.choice();
+        match crate::project_files::export(&sources, listing, ticked, &path) {
+            Ok(written) => {
+                self.status_message = format!("Exported {written}");
+                window.set_outcome(written);
+            }
+            Err(error) => self.error_message = Some(error),
         }
     }
 
@@ -865,8 +1019,9 @@ impl DungeonMakerApp {
                 catalog: &self.catalog,
                 custom_names: &mut self.custom_names,
                 prefabs: &mut self.prefabs,
-                custom_models: &self.custom_models,
+                custom_models: &mut self.custom_models,
                 texture_setting: &mut self.texture_setting,
+                view_options: &mut self.view_options,
                 game_texture_mode: self.game_texture_mode,
                 unity: self.unity_text.as_deref(),
             };
@@ -886,7 +1041,8 @@ impl DungeonMakerApp {
                         .show(window_context, |ui| {
                             ui.heading(view.description());
                             ui.separator();
-                            action = view.show_properties(ui, &locations, &references);
+                            let options = &mut *resources.view_options;
+                            action = view.show_properties(ui, &locations, &references, options);
                         });
                     egui::CentralPanel::default()
                         .frame(egui::Frame::none())
@@ -1546,8 +1702,13 @@ impl DungeonMakerApp {
                 0.0,
                 (placement.grid_z - here.grid_z) as f32 * RDB_BLOCK_SIDE,
             );
-            let Ok((scene, _)) = dungeon_view::load_room_scene(placement, &self.project, library) else {
+            let Ok((scene, room)) = dungeon_view::load_room_scene(placement, &self.project, library) else {
                 continue;
+            };
+            let category = dungeon_view::cell_category(placement, room, &self.project);
+            let doorways = PlacedDoorways {
+                spot: (placement.grid_x - here.grid_x, placement.grid_z - here.grid_z),
+                doorways: CellDoorways::find(category, room.is_none(), &scene.objects, library),
             };
             // Its doors, in the game's order, for the doors the game switches off.
             let origin = crate::export::cell_origin(placement);
@@ -1572,7 +1733,7 @@ impl DungeonMakerApp {
                 Some(room) => format!("{} (your cell)", room.name),
                 None => placement.block_name.clone(),
             };
-            cells.push(ContextCell { label, layout_index: index });
+            cells.push(ContextCell { label, layout_index: index, doorways });
         }
         Some(DungeonContext {
             dungeon: dungeon.clone(),
@@ -2010,8 +2171,47 @@ impl DungeonMakerApp {
                     self.status_message = format!("Created {name}");
                 }
             }
+            PanelAction::RandomDungeon => self.open_random_dungeon_window(),
             PanelAction::Delete(id) => self.delete_prompt = Some(id),
         }
+    }
+
+    /// Opens the window for a random dungeon.
+    fn open_random_dungeon_window(&mut self) {
+        // The project's cells may be used in it, as they are now.
+        self.store_workspace_changes();
+        match self.library.as_mut() {
+            Some(library) => {
+                self.random_dungeon_window = Some(RandomDungeonWindow::new(&self.project, library));
+            }
+            None => {
+                self.error_message = Some(
+                    "Choose your ARENA2 folder first: random dungeons are made of Daggerfall's cells.".into(),
+                );
+            }
+        }
+    }
+
+    /// Draws the window for a random dungeon, if it is open, and adds the
+    /// dungeon asked for to the project and opens it.
+    fn show_random_dungeon_window(&mut self, context: &egui::Context) {
+        let (Some(window), Some(library)) = (self.random_dungeon_window.as_mut(), self.library.as_mut())
+        else {
+            return;
+        };
+        let mut is_open = true;
+        let created = window.show(context, &self.project, library, &self.custom_names, &mut is_open);
+        if !is_open {
+            self.random_dungeon_window = None;
+        }
+        let Some(new) = created else { return };
+        let id = self.project.add_empty_dungeon(&new.name);
+        if let Some(dungeon) = self.project.dungeon_mut(id) {
+            dungeon.dungeon_type = Some(new.dungeon_type);
+            dungeon.rooms = new.rooms;
+        }
+        self.open_project_item(id);
+        self.status_message = format!("Created {} in the project", new.name);
     }
 
     /// Deletes the project room or dungeon `id`, closing it first if it is open.
@@ -2141,8 +2341,13 @@ impl DungeonMakerApp {
         }
     }
 
-    /// Opens the project saved at `path`, replacing the open one.
+    /// Opens the project saved at `path`, replacing the open one. Exported
+    /// project files, which have the same extension, are offered to import instead.
     fn open_project_file(&mut self, path: &Path) {
+        if crate::project_files::is_packed(path) {
+            self.open_files_to_import(path);
+            return;
+        }
         match Project::load(path) {
             Ok(project) => {
                 self.set_workspace(Workspace::Empty, None);
@@ -2158,6 +2363,9 @@ impl DungeonMakerApp {
         self.saved_project = project.clone();
         self.project = project;
         self.project_path = path;
+        // They list what is in the project they were opened in.
+        self.random_dungeon_window = None;
+        self.files_export = None;
     }
 
     /// Saves the project to its file, asking for one if it has never been saved.
@@ -2175,10 +2383,7 @@ impl DungeonMakerApp {
             .set_title("Save project")
             .add_filter("Daggerfall Dungeon Maker project", &[PROJECT_FILE_EXTENSION])
             .set_file_name(format!("{}.{PROJECT_FILE_EXTENSION}", self.project_title()));
-        let Some(mut path) = dialog.save_file() else { return false };
-        if path.extension().is_none_or(|extension| !extension.eq_ignore_ascii_case(PROJECT_FILE_EXTENSION)) {
-            path.as_mut_os_string().push(format!(".{PROJECT_FILE_EXTENSION}"));
-        }
+        let Some(path) = dialog.save_file().map(with_project_extension) else { return false };
         self.save_project_to(&path)
     }
 
@@ -2250,23 +2455,23 @@ impl DungeonMakerApp {
                     ui.menu_button("Edit", |ui| editor.edit_menu(ui));
                 }
                 ui.menu_button("View", |ui| {
-                    ui.checkbox(&mut self.project_panel.is_open, "Project panel");
+                    ui.checkbox(&mut self.project_panel.view.is_open, "Project panel");
                     match (&mut self.workspace, library) {
                         (Workspace::Room(editor), Some(library)) => {
                             ui.separator();
-                            editor.view_menu(ui, library);
+                            editor.view_menu(ui, library, &mut self.view_options);
                         }
                         (Workspace::Dungeon(view), Some(library)) => {
                             ui.separator();
-                            view.view_menu(ui, library);
+                            view.view_menu(ui, library, &mut self.view_options);
                         }
                         (Workspace::Exterior(view), Some(library)) => {
                             ui.separator();
-                            view.view_menu(ui, library);
+                            view.view_menu(ui, library, &mut self.view_options);
                         }
                         (Workspace::Interior(view), Some(library)) => {
                             ui.separator();
-                            view.view_menu(ui, library);
+                            view.view_menu(ui, library, &mut self.view_options);
                         }
                         _ => {}
                     }
@@ -2316,6 +2521,32 @@ impl DungeonMakerApp {
         if ui.button("Locate Blender…").on_hover_text(hover).clicked() {
             ui.close_menu();
             self.locate_blender();
+        }
+        ui.separator();
+        let files_response = ui
+            .add_enabled(self.can_open_dungeons(), egui::Button::new("Import Project Files…"))
+            .on_hover_text(
+                "Brings dungeons, cells, settlements, outdoor cells, interiors and custom models into your project \
+                 from a .ddm file made with File > Export Project Files…. The file is checked first, and you \
+                 choose what comes in; nothing you have is replaced.",
+            )
+            .on_disabled_hover_text("Needs the game data, including MAPS.BSA");
+        if files_response.clicked() {
+            ui.close_menu();
+            self.choose_files_to_import();
+        }
+        let import_button = egui::Button::new("Import Daggerfall Unity mod…");
+        let import_response = ui
+            .add_enabled(self.can_open_dungeons(), import_button)
+            .on_hover_text(
+                "Brings what a Daggerfall Unity mod (.dfmod) holds into your project: its dungeons and \
+                 settlements, dungeon and outdoor cells, replaced buildings, models and images. You choose \
+                 what, in the window it opens. The mod itself is not changed.",
+            )
+            .on_disabled_hover_text("Needs the game data, including MAPS.BSA");
+        if import_response.clicked() {
+            ui.close_menu();
+            self.choose_mod_to_import();
         }
     }
 
@@ -2582,9 +2813,13 @@ impl DungeonMakerApp {
             .collect();
         let mut description = format!(
             "Delete the model {name} (model {model_id}) from Custom Models? Its saved files are removed from the \
-             editor's data folder, which cannot be undone. The file it was imported from is not touched:\n{}",
-            model.source
+             editor's data folder, which cannot be undone. "
         );
+        match model.source.starts_with(crate::combine::COMBINED_SOURCE) {
+            true => description.push_str(&format!("It was not imported from a file.\n{}", model.source)),
+            false => description
+                .push_str(&format!("The file it was imported from is not touched:\n{}", model.source)),
+        }
         let places: Vec<String> = rooms.iter().chain(&prefabs).cloned().collect();
         if !places.is_empty() {
             description.push_str(&format!(
@@ -2745,18 +2980,13 @@ impl DungeonMakerApp {
             ui.close_menu();
         }
         export_response.on_disabled_hover_text("Needs the game data, including MAPS.BSA");
-        let import_button = egui::Button::new("Import Daggerfall Unity mod…");
-        let import_response = ui
-            .add_enabled(self.can_open_dungeons(), import_button)
-            .on_hover_text(
-                "Brings what a Daggerfall Unity mod (.dfmod) holds into your project: its dungeons and \
-                 settlements, dungeon and outdoor cells, replaced buildings, models and images. You choose \
-                 what, in the window it opens. The mod itself is not changed.",
-            )
-            .on_disabled_hover_text("Needs the game data, including MAPS.BSA");
-        if import_response.clicked() {
+        let files_response = ui.button("Export Project Files…").on_hover_text(
+            "Puts dungeons, cells, settlements, outdoor cells, interiors and custom models of your project, \
+             whichever you choose, in one compressed .ddm file: to import into another project, or share",
+        );
+        if files_response.clicked() {
             ui.close_menu();
-            self.choose_mod_to_import();
+            self.open_files_export();
         }
         ui.separator();
         let has_library = self.library.is_some();
@@ -2772,6 +3002,15 @@ impl DungeonMakerApp {
         }
         if has_library && !self.can_open_dungeons() {
             dungeon_response.on_disabled_hover_text("MAPS.BSA was not found in the ARENA2 folder.");
+        }
+        let random_button = egui::Button::new("New random dungeon…");
+        if ui
+            .add_enabled(has_library, random_button)
+            .on_hover_text(project_panel::RANDOM_DUNGEON_HINT)
+            .clicked()
+        {
+            ui.close_menu();
+            self.open_random_dungeon_window();
         }
         let has_workspace = !matches!(self.workspace, Workspace::Empty);
         if ui.add_enabled(has_workspace, egui::Button::new("Close")).clicked() {
@@ -2868,8 +3107,9 @@ impl DungeonMakerApp {
             catalog: &self.catalog,
             custom_names: &mut self.custom_names,
             prefabs: &mut self.prefabs,
-            custom_models: &self.custom_models,
+            custom_models: &mut self.custom_models,
             texture_setting: &mut self.texture_setting,
+            view_options: &mut self.view_options,
             game_texture_mode: self.game_texture_mode,
             unity: self.unity_text.as_deref(),
         };
@@ -3003,7 +3243,8 @@ impl DungeonMakerApp {
                     |ui| {
                         ui.heading("Properties");
                         ui.separator();
-                        interior_action = view.show_properties(ui, &locations, &references);
+                        let options = &mut *resources.view_options;
+                        interior_action = view.show_properties(ui, &locations, &references, options);
                     },
                 );
                 egui::CentralPanel::default()
@@ -3057,7 +3298,8 @@ impl DungeonMakerApp {
                     }
                 });
                 // The inside of a project cell's building, when it is being edited.
-                view.show_inside_window(context, &mut resources, self.project_panel.interiors());
+                let own = own_insides(&self.project);
+                view.show_inside_window(context, &mut resources, self.project_panel.interiors(), &own);
                 // Trying to change Daggerfall's own settlement or cell offers a copy.
                 if view.take_blocked_edit() && self.copy_prompt.is_none() {
                     let subject = match self.opened_item {
@@ -3536,8 +3778,9 @@ impl DungeonMakerApp {
             catalog: &self.catalog,
             custom_names: &mut self.custom_names,
             prefabs: &mut self.prefabs,
-            custom_models: &self.custom_models,
+            custom_models: &mut self.custom_models,
             texture_setting: &mut self.texture_setting,
+            view_options: &mut self.view_options,
             game_texture_mode: self.game_texture_mode,
             unity: self.unity_text.as_deref(),
         };
@@ -3711,12 +3954,14 @@ impl DungeonMakerApp {
             catalog: &self.catalog,
             custom_names: &mut self.custom_names,
             prefabs: &mut self.prefabs,
-            custom_models: &self.custom_models,
+            custom_models: &mut self.custom_models,
             texture_setting: &mut self.texture_setting,
+            view_options: &mut self.view_options,
             game_texture_mode: self.game_texture_mode,
             unity: self.unity_text.as_deref(),
         };
         let interiors = self.project_panel.interiors();
+        let own_insides = own_insides(&self.project);
         let mark = if unsaved { "*" } else { "" };
         let title = format!("{}{mark} in {settlement_name} - {APPLICATION_NAME}", window.view.title);
         let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size(ROOM_WINDOW_SIZE);
@@ -3751,7 +3996,7 @@ impl DungeonMakerApp {
                 }
             });
             // The inside of a building of the cell, when it is being edited.
-            window.view.show_inside_window(window_context, &mut resources, interiors);
+            window.view.show_inside_window(window_context, &mut resources, interiors, &own_insides);
             if let Some(prompt) = prompt {
                 copy_choice = show_copy_prompt(window_context, prompt.subject);
             }
@@ -4118,8 +4363,10 @@ impl eframe::App for DungeonMakerApp {
                 }
             }
         }
+        self.show_random_dungeon_window(context);
         self.show_export_window(context);
         self.show_mod_import(context);
+        self.show_project_files(context);
         show_controls_window(context, &mut self.show_controls_window);
         self.show_room_windows(context);
         self.show_cell_window(context);
@@ -4144,6 +4391,7 @@ impl eframe::App for DungeonMakerApp {
         eframe::set_value(storage, PANEL_VIEW_STORAGE_KEY, &self.project_panel.view);
         eframe::set_value(storage, EXPORT_SETTINGS_STORAGE_KEY, &self.export_window.settings);
         eframe::set_value(storage, DUNGEON_TEXTURES_STORAGE_KEY, &self.texture_setting);
+        eframe::set_value(storage, VIEW_OPTIONS_STORAGE_KEY, &self.view_options);
         let blender =
             self.blender_program.as_ref().map(|path| path.display().to_string()).unwrap_or_default();
         storage.set_string(BLENDER_STORAGE_KEY, blender);
@@ -4153,6 +4401,31 @@ impl eframe::App for DungeonMakerApp {
             eframe::set_value(storage, OPENINGS_STORAGE_KEY, openings);
         }
     }
+}
+
+/// `path` with the extension of project files, if it has another or none.
+fn with_project_extension(mut path: PathBuf) -> PathBuf {
+    if path.extension().is_none_or(|extension| !extension.eq_ignore_ascii_case(PROJECT_FILE_EXTENSION)) {
+        path.as_mut_os_string().push(format!(".{PROJECT_FILE_EXTENSION}"));
+    }
+    path
+}
+
+/// The buildings of `project`'s outdoor cells that have an inside.
+fn own_insides(project: &Project) -> Vec<exterior_view::OwnInside> {
+    let mut insides = Vec::new();
+    for cell in project.outdoor_cells() {
+        for (record, building) in cell.data.buildings.iter().enumerate() {
+            if !building.interior.models.is_empty() {
+                insides.push(exterior_view::OwnInside {
+                    key: InteriorKey { block: cell.block_name(), record },
+                    label: format!("{}, building {}", cell.name, record + 1),
+                    building_type: building.data.building_type,
+                });
+            }
+        }
+    }
+    insides
 }
 
 /// Short title of the room in an editor: the project room's name, or the
@@ -4252,7 +4525,7 @@ fn show_room_window_contents(
         egui::menu::bar(ui, |ui| {
             ui.menu_button("Edit", |ui| window.editor.edit_menu(ui));
             ui.menu_button("View", |ui| {
-                window.editor.view_menu(ui, resources.library);
+                window.editor.view_menu(ui, resources.library, resources.view_options);
                 ui.separator();
                 viewport_tools::dungeon_texture_menu(
                     ui,

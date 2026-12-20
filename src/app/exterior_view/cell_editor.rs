@@ -57,6 +57,7 @@ use crate::project::ProjectOutdoorCell;
 use crate::scene::{SceneObject, SceneObjectKind};
 
 mod inside_editor;
+pub use inside_editor::OwnInside;
 
 /// Most undo steps kept.
 const MAX_UNDO: usize = 200;
@@ -623,7 +624,7 @@ impl ExteriorView {
     ) -> Option<Vec3> {
         let ray = self.camera.ray_through(projection.screen_to_ndc(pointer), aspect_ratio(projection.rect));
         let options = PickOptions {
-            ignore_back_faces: self.view_settings.cull_back_faces,
+            ignore_back_faces: self.view_options.settlements.cull_back_faces,
             include_models: true,
             include_flats: false,
             include_lights: false,

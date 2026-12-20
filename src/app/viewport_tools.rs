@@ -4,12 +4,14 @@
 use eframe::{egui, egui_wgpu};
 use glam::{Mat4, Vec2, Vec3};
 
-use crate::arena2::{Arena2Library, RDB_BLOCK_SIDE};
+use super::view_options::ViewOptions;
+use crate::arena2::{Arena2Library, TextureKey, RDB_BLOCK_SIDE};
 use crate::camera::OrbitCamera;
 use crate::catalog::AssetCatalog;
-use crate::connectors::{is_on_cell_edge, unclosed_faces, OpenFace, UnclosedFace};
+use crate::connectors::{is_inside_cell, is_on_cell_edge, unclosed_faces, OpenFace};
 use crate::custom_models::CustomModelLibrary;
 use crate::custom_names::CustomNames;
+use crate::doorways::{cell_beyond, doorways_to_nowhere, Doorway, PlacedDoorways};
 use crate::dungeon_textures::{DungeonIdentity, DungeonTextures, TextureMode, TextureSetting};
 use crate::prefabs::PrefabLibrary;
 use crate::render::{FrameRequest, SceneRenderer, ViewportTarget};
@@ -32,10 +34,12 @@ pub struct EditorResources<'resources> {
     pub custom_names: &'resources mut CustomNames,
     /// The user's prefabs, listed in the asset palette and made from any editor.
     pub prefabs: &'resources mut PrefabLibrary,
-    /// The models the user imported, listed in the asset palette.
-    pub custom_models: &'resources CustomModelLibrary,
+    /// The user's own models, listed in the asset palette: imported, or combined in a cell editor.
+    pub custom_models: &'resources mut CustomModelLibrary,
     /// Which textures dungeons are drawn with (View > Dungeon textures).
     pub texture_setting: &'resources mut TextureSetting,
+    /// How the views draw: every view takes these over when it is drawn.
+    pub view_options: &'resources mut ViewOptions,
     /// The texture mode in Daggerfall Unity's own settings, if they were found.
     pub game_texture_mode: Option<TextureMode>,
     /// Daggerfall Unity's word lists, which people's names are made from, if found.
@@ -48,6 +52,25 @@ impl EditorResources<'_> {
     pub fn dungeon_textures(&self, identity: Option<&DungeonIdentity>) -> Option<DungeonTextures> {
         let mode = self.texture_setting.mode(self.game_texture_mode)?;
         Some(DungeonTextures::for_dungeon(identity?, mode))
+    }
+
+    /// Makes the models `objects`, which are `of` somewhere, one model of the
+    /// user's own called `name` (see [`crate::combine::combine`], which takes
+    /// `drawn_with`). Returns its id, and where it stands as they do.
+    pub fn combine_models(
+        &mut self,
+        objects: &[&SceneObject],
+        drawn_with: impl Fn(&SceneObject, TextureKey) -> TextureKey,
+        name: &str,
+        of: &str,
+    ) -> Result<(u32, Vec3), String> {
+        let made = crate::combine::combine(objects, drawn_with, self.custom_models, self.library)?;
+        let source = format!("{}: {} models of {of}", crate::combine::COMBINED_SOURCE, objects.len());
+        let model = self.custom_models.add_model(name, &source, false, made.submeshes, made.images)?;
+        self.library.add_custom_model(model.mesh.clone(), model.textures.clone(), model.files.clone());
+        let id = model.id;
+        self.custom_names.set_model_name(id, name);
+        Ok((id, made.base))
     }
 }
 
@@ -237,39 +260,85 @@ const UNCLOSED_STROKE: egui::Color32 = egui::Color32::from_rgb(255, 210, 40);
 /// Shortest time between two checks of the openings while things keep changing, in seconds.
 pub const UNCLOSED_CHECK_INTERVAL: f64 = 0.3;
 
+/// An opening that leads to empty space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnclosedOpening {
+    /// The cell it is in, by its place among the cells checked.
+    pub cell: usize,
+    /// The opening, in world space.
+    pub face: OpenFace,
+}
+
+impl UnclosedOpening {
+    /// Whether it is inside the cell at grid spot `spot` rather than on its
+    /// edge. Inside Daggerfall's own cells, unchanged, such an opening is as it
+    /// is meant to be: a corridor that a lever turns into place, for example.
+    pub fn is_inside_cell(&self, (x, z): (i32, i32)) -> bool {
+        let origin = glam::Vec3::new(x as f32, 0.0, z as f32) * RDB_BLOCK_SIDE;
+        is_inside_cell(&OpenFace { center: self.face.center - origin, ..self.face }, RDB_BLOCK_SIDE)
+    }
+}
+
 /// The openings of the first `checked` objects of `objects` that lead to empty
-/// space (see [`unclosed_faces`]), leaving out those Daggerfall's own dungeons
-/// leave open too and, with `skip_cell_edges`, those on the cell's edge (where
-/// a cell edited on its own meets its neighbours). The rest of `objects` (the
-/// cells around) can close openings but are not checked. `None` until the
-/// openings Daggerfall leaves open have been learned.
+/// space: those of their pieces (see [`unclosed_faces`]), leaving out those
+/// Daggerfall's own dungeons leave open too, and the doorways of the first
+/// `checked_cells` of `cells` that open onto nothing (see
+/// [`doorways_to_nowhere`]). The rest of `objects` and `cells` (the cells
+/// around an edited one) can close openings but are not checked. `None` until
+/// the openings Daggerfall leaves open have been learned.
+///
+/// Without `cells`, for a cell edited on its own, openings on the cell's edge
+/// are left out: there it meets its neighbours. With several cells checked, an
+/// object's `group_index` is the cell it is in.
 pub fn find_unclosed_openings(
     objects: &[SceneObject],
     checked: usize,
-    skip_cell_edges: bool,
+    cells: &[PlacedDoorways],
+    checked_cells: usize,
     library: &mut Arena2Library,
     catalog: &AssetCatalog,
     faces_cache: &mut std::collections::HashMap<u32, std::sync::Arc<[OpenFace]>>,
-) -> Option<Vec<UnclosedFace>> {
+) -> Option<Vec<UnclosedOpening>> {
     let left_open = catalog.openings_left_open.clone()?;
-    Some(
-        unclosed_faces(objects, |index| index < checked, library, faces_cache)
-            .into_iter()
-            .filter(|face| !left_open.contains(face.model_id, face.face_index))
-            .filter(|face| !(skip_cell_edges && is_on_cell_edge(&face.face, RDB_BLOCK_SIDE)))
-            .collect(),
-    )
+    // The doorways with nothing beyond them. Whether those can be reached
+    // decides, also for the openings of the pieces they are in.
+    let doorway_face = |cell: usize, doorway: Doorway| {
+        let (x, z) = cells[cell].spot;
+        let face = doorway.face();
+        let origin = glam::Vec3::new(x as f32, 0.0, z as f32) * RDB_BLOCK_SIDE;
+        OpenFace { center: face.center + origin, ..face }
+    };
+    let unmet: Vec<OpenFace> = (0..checked_cells.min(cells.len()))
+        .flat_map(|cell| cells[cell].doorways.open.iter().map(move |doorway| (cell, doorway)))
+        .filter(|&(cell, doorway)| cell_beyond(cells, cell, doorway).is_none())
+        .map(|(cell, doorway)| doorway_face(cell, doorway))
+        .collect();
+
+    let pieces = unclosed_faces(objects, |index| index < checked, library, faces_cache)
+        .into_iter()
+        .filter(|found| !left_open.contains(found.model_id, found.face_index))
+        .filter(|found| !(cells.is_empty() && is_on_cell_edge(&found.face, RDB_BLOCK_SIDE)))
+        .filter(|found| !unmet.iter().any(|doorway| found.face.holds(doorway)))
+        .map(|found| UnclosedOpening {
+            cell: if checked_cells > 1 { objects[found.owner].group_index } else { 0 },
+            face: found.face,
+        });
+    let doorways = doorways_to_nowhere(cells)
+        .into_iter()
+        .filter(|&(cell, _)| cell < checked_cells)
+        .map(|(cell, doorway)| UnclosedOpening { cell, face: doorway_face(cell, doorway) });
+    Some(pieces.chain(doorways).collect())
 }
 
 /// Draws a yellow pane over each opening that leads to empty space.
 pub fn draw_unclosed_openings(
     painter: &egui::Painter,
     projection: &ViewportProjection,
-    faces: &[UnclosedFace],
+    openings: &[UnclosedOpening],
 ) {
-    for face in faces {
+    for opening in openings {
         let corners: Option<Vec<egui::Pos2>> =
-            face.face.corners().iter().map(|&corner| projection.world_to_screen(corner)).collect();
+            opening.face.corners().iter().map(|&corner| projection.world_to_screen(corner)).collect();
         if let Some(corners) = corners {
             painter.add(egui::Shape::convex_polygon(
                 corners,

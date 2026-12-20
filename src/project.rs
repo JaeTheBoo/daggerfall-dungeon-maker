@@ -62,6 +62,14 @@ pub struct ProjectRoom {
     pub objects: Vec<SceneObject>,
 }
 
+impl ProjectRoom {
+    /// The block name the cell goes by in a dungeon's layout. One made from
+    /// nothing has no block name of its own, so its name stands in.
+    pub fn placed_block_name(&self) -> String {
+        self.based_on.clone().unwrap_or_else(|| self.name.clone())
+    }
+}
+
 /// The kind of a cell. Daggerfall tells it by the first letter of the cell's
 /// block name (`N0000004.RDB` is an interior), so a project cell is exported
 /// under a block name starting with its category's letter.
@@ -615,6 +623,11 @@ impl ModDetails {
 }
 
 impl Project {
+    /// An empty project whose entries get ids larger than `id`.
+    pub(crate) fn numbered_after(id: ItemId) -> Self {
+        Self { next_id: id, ..Self::default() }
+    }
+
     /// Returns a fresh id for a new entry.
     pub fn new_id(&mut self) -> ItemId {
         self.next_id += 1;
@@ -980,6 +993,13 @@ impl Project {
         dungeons
     }
 
+    /// Every dungeon cell of the project, in tree order.
+    pub fn rooms(&self) -> Vec<&ProjectRoom> {
+        let mut rooms = Vec::new();
+        collect_rooms(&self.entries, &mut rooms);
+        rooms
+    }
+
     /// The name and map spot of every placed project dungeon except `except`.
     pub fn placed_dungeons(&self, except: Option<ItemId>) -> Vec<(&str, MapPixel)> {
         self.dungeons()
@@ -1003,9 +1023,7 @@ impl Project {
     /// The project's cells (dungeon cells and outdoor cells) that hold model
     /// `model_id`, with how many copies each holds.
     pub fn rooms_using_model(&self, model_id: u32) -> Vec<(&str, usize)> {
-        let mut rooms = Vec::new();
-        collect_rooms(&self.entries, &mut rooms);
-        let rooms = rooms.into_iter().map(|room| {
+        let rooms = self.rooms().into_iter().map(|room| {
             (room.name.as_str(), room.objects.iter().filter(|object| object.is_model(model_id)).count())
         });
         let cells = self
@@ -1366,6 +1384,28 @@ struct ProjectFile {
     mod_details: Option<ModDetails>,
 }
 
+/// An entry as a project file saves it, for other files that hold entries
+/// (see [`crate::project_files`]).
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct SavedEntry(EntryFile);
+
+impl SavedEntry {
+    pub(crate) fn of(entry: &ProjectEntry) -> Self {
+        Self(EntryFile::from_entry(entry))
+    }
+
+    /// The largest id saved in it, or 0.
+    pub(crate) fn largest_id(&self) -> ItemId {
+        self.0.largest_room_id()
+    }
+
+    /// The entry, not yet in `project`, which gives an id to one saved without.
+    pub(crate) fn into_entry(self, project: &mut Project) -> Result<ProjectEntry, String> {
+        self.0.into_entry(project)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum EntryFile {
@@ -1467,6 +1507,11 @@ impl LandFile {
     }
 
     fn into_shape(self) -> Result<LandShape, String> {
+        // Larger than any settlement's land, and small enough to count in.
+        const FURTHEST: i32 = 1 << 20;
+        if !(-FURTHEST..=FURTHEST).contains(&self.west) || !(-FURTHEST..=FURTHEST).contains(&self.south) {
+            return Err("its land starts far outside it".to_string());
+        }
         let mut shape = LandShape::default();
         for (row, line) in (self.south..).zip(&self.rows) {
             for (column, word) in (self.west..).zip(line.split_whitespace()) {
@@ -1884,6 +1929,10 @@ impl EntryFile {
                 })
             }
             Self::Settlement { name, based_on, width, height, cells, buildings, location, land } => {
+                // (Far more than one can have, but a number that can be counted to.)
+                if width.max(height) > 1000 {
+                    return Err(format!("settlement {name}: it cannot be {width} × {height} cells"));
+                }
                 let land = match land {
                     Some(land) => land.into_shape().map_err(|error| format!("settlement {name}: {error}"))?,
                     None => LandShape::default(),

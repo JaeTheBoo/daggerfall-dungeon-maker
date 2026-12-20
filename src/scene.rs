@@ -998,6 +998,38 @@ impl Scene {
         }
     }
 
+    /// `indices` with the rest of each placed prefab among them; the last one stays last.
+    pub fn with_whole_prefabs(&self, indices: Vec<usize>) -> Vec<usize> {
+        let in_prefab =
+            |index: &usize| self.objects.get(*index).is_some_and(|object| object.prefab.is_some());
+        if !indices.iter().any(in_prefab) {
+            return indices;
+        }
+        let mut whole = Vec::with_capacity(indices.len());
+        for &index in &indices {
+            for member in self.prefab_of(index) {
+                if !whole.contains(&member) {
+                    whole.push(member);
+                }
+            }
+        }
+        // The one chosen last leads a move (it lands on the snap grid), so it stays last.
+        if let Some(&last) = indices.last() {
+            whole.retain(|&index| index != last);
+            whole.push(last);
+        }
+        whole
+    }
+
+    /// The placed prefab `indices` are, when they are exactly the objects of
+    /// one: its mark and its objects.
+    pub fn as_one_prefab(&self, indices: &[usize]) -> Option<(PrefabMember, Vec<usize>)> {
+        let member = self.objects.get(*indices.first()?)?.prefab.clone()?;
+        let members = self.prefab_members(member.instance);
+        (members.len() == indices.len() && indices.iter().all(|index| members.contains(index)))
+            .then_some((member, members))
+    }
+
     /// A number no object list of the cell uses yet, for a new one.
     pub fn new_folder_id(&self) -> u32 {
         self.objects

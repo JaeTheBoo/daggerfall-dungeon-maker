@@ -30,10 +30,11 @@ use crate::app::viewport_tools::{
 use crate::arena2::Arena2Library;
 use crate::arena2::RDB_BLOCK_SIDE;
 use crate::connectors::{OpenFace, Snap};
+use crate::doorways::{CellDoorways, PlacedDoorways, DOORWAY_SIZE};
 use crate::picking::{intersect_horizontal_plane, pick_object, PickOptions};
-use crate::render::{FrameRequest, RoomOutline};
+use crate::render::{EntranceBox, EntranceKind, FrameRequest, RoomOutline};
 use crate::scene::OUTSIDE_CELL_TOLERANCE;
-use crate::scene::{ObjectId, SceneObject, SceneObjectKind};
+use crate::scene::{ObjectId, Scene, SceneObject, SceneObjectKind};
 
 /// Length of the gizmo arrows as a fraction of the camera distance to the object.
 const GIZMO_SIZE_FACTOR: f32 = 0.15;
@@ -47,6 +48,8 @@ const GIZMO_RING_SEGMENTS: usize = 48;
 const ROTATION_SNAP_DEGREES: f32 = 15.0;
 /// Colour of the face a model being placed snaps to.
 const SNAP_FACE_COLOR: egui::Color32 = egui::Color32::from_rgb(90, 255, 140);
+/// Colour of the label of a doorway the cell is expected to have but does not.
+const EXPECTED_DOORWAY_COLOR: egui::Color32 = egui::Color32::from_rgb(110, 185, 255);
 /// Colour of the path a selected object's action moves it along.
 const TRAJECTORY_COLOR: egui::Color32 = egui::Color32::from_rgb(190, 90, 255);
 /// Points along a trajectory line.
@@ -196,6 +199,47 @@ const PREFAB_BOX_MARGIN: f32 = 0.1;
 const BOX_EDGES: [(usize, usize); 12] =
     [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
 
+/// Draws a green box around the placed prefab of `scene` under the pointer
+/// (`hovered_prefab`) and around each one among the objects `selected`.
+pub fn draw_prefab_boxes(
+    painter: &egui::Painter,
+    projection: &ViewportProjection,
+    scene: &Scene,
+    hovered_prefab: &[usize],
+    selected: &[usize],
+    library: &mut Arena2Library,
+) {
+    let mut instances: Vec<u32> = Vec::new();
+    for &index in hovered_prefab.iter().chain(selected) {
+        if let Some(member) = scene.objects.get(index).and_then(|object| object.prefab.as_ref()) {
+            if !instances.contains(&member.instance) {
+                instances.push(member.instance);
+            }
+        }
+    }
+    for instance in instances {
+        let members = scene.prefab_members(instance);
+        let Some((minimum, maximum)) = scene.bounds_of(&members, library) else { continue };
+        let corners = crate::scene::box_corners(
+            minimum - Vec3::splat(PREFAB_BOX_MARGIN),
+            maximum + Vec3::splat(PREFAB_BOX_MARGIN),
+        );
+        let width = if hovered_prefab.first().is_some_and(|&index| members.contains(&index)) {
+            2.5_f32
+        } else {
+            1.5_f32
+        };
+        for (start, end) in BOX_EDGES {
+            let (Some(start), Some(end)) =
+                (projection.world_to_screen(corners[start]), projection.world_to_screen(corners[end]))
+            else {
+                continue;
+            };
+            painter.line_segment([start, end], egui::Stroke::new(width, PREFAB_COLOR));
+        }
+    }
+}
+
 /// Colour of the line drawn from an object to the pointer while tying its action.
 const TYING_LINE_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 60, 60);
 
@@ -236,6 +280,16 @@ impl RoomEditor {
         }
         let selected_objects = self.selected_indices();
         self.switched_off_doors = self.find_switched_off_doors(resources.library);
+        self.update_unclosed_openings(ui, resources);
+        let expected_doorways = self.expected_doorways();
+        let doorway_boxes: Vec<EntranceBox> = expected_doorways
+            .iter()
+            .map(|&(doorway, is_there)| EntranceBox {
+                corners: doorway.box_corners(),
+                highlighted: false,
+                kind: if is_there { EntranceKind::Doorway } else { EntranceKind::ExpectedDoorway },
+            })
+            .collect();
         // The selected dungeon's textures, as the cell looks there in the game.
         let dungeon_textures = match self.dungeon_context {
             Some(_) => resources.dungeon_textures(self.dungeon_identity.as_ref()),
@@ -263,7 +317,7 @@ impl RoomEditor {
                 .dungeon_context
                 .as_ref()
                 .map_or(&ROOM_OUTLINE[..], |context| &context.outlines),
-            settings: &self.view_settings,
+            settings: &self.view_options.dungeons,
             grid_height: self.grid_height,
             snap_grid_spacing: self.snap.enabled.then_some(self.snap.step),
             size_in_pixels: size_in_pixels(ui, rect),
@@ -271,8 +325,8 @@ impl RoomEditor {
             dungeon_textures,
             climate_textures: None,
             warned_objects: &self.switched_off_doors,
-            entrance_boxes: &[],
-            lighting: match self.view_settings.game_lighting {
+            entrance_boxes: &doorway_boxes,
+            lighting: match self.view_options.dungeons.game_lighting {
                 true => crate::lighting::GameLighting::Dungeon,
                 false => crate::lighting::GameLighting::Off,
             },
@@ -289,12 +343,28 @@ impl RoomEditor {
         }
         if preview.is_none() {
             self.draw_trajectories(&painter, &projection, resources.library);
-        }
-        self.update_unclosed_openings(ui, resources);
-        if preview.is_none() {
             draw_unclosed_openings(&painter, &projection, &self.unclosed);
         }
-        self.draw_prefab_boxes(&painter, &projection, &hovered_prefab, resources.library);
+        for (doorway, _) in expected_doorways.iter().filter(|(_, is_there)| !is_there) {
+            let top = doorway.threshold() + Vec3::Y * DOORWAY_SIZE.y;
+            if let Some(at) = projection.world_to_screen(top) {
+                painter.text(
+                    at,
+                    egui::Align2::CENTER_BOTTOM,
+                    "Expected doorway",
+                    egui::FontId::proportional(13.0),
+                    EXPECTED_DOORWAY_COLOR,
+                );
+            }
+        }
+        draw_prefab_boxes(
+            &painter,
+            &projection,
+            &self.scene,
+            &hovered_prefab,
+            &selected_objects,
+            resources.library,
+        );
         self.draw_gizmo(&painter, &gizmo_handles);
         self.draw_snap_face(&painter, &projection);
         if let Some(source) = self.viewport.tying_from {
@@ -796,12 +866,11 @@ impl RoomEditor {
         }
     }
 
-    /// Outlines the face a model being placed snaps to.
-    /// Finds again the openings that lead to empty space, when the cell (or
-    /// the cells shown around it) changed, at most every
-    /// [`UNCLOSED_CHECK_INTERVAL`] while it keeps changing. Without the cells
-    /// around it, openings on the cell's edge are left out: there they meet the
-    /// neighbouring cells.
+    /// Finds again the cell's doorways and the openings that lead to empty
+    /// space, when the cell (or the cells shown around it) changed, at most
+    /// every [`UNCLOSED_CHECK_INTERVAL`] while it keeps changing. Without the
+    /// cells around it, openings on the cell's edge are left out: there they
+    /// meet the neighbouring cells.
     fn update_unclosed_openings(&mut self, ui: &egui::Ui, resources: &mut EditorResources<'_>) {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -821,7 +890,9 @@ impl RoomEditor {
                 }
             }
         }
-        (context.is_some(), resources.catalog.openings_left_open.is_some()).hash(&mut hasher);
+        let category = self.category().unwrap_or_default();
+        (context.is_some(), resources.catalog.openings_left_open.is_some(), category.letter())
+            .hash(&mut hasher);
         let key = hasher.finish();
         let now = ui.input(|input| input.time);
         match self.unclosed_checked {
@@ -832,21 +903,34 @@ impl RoomEditor {
             }
             _ => {}
         }
+        // Only Daggerfall's own cells are read-only.
+        let doorways = CellDoorways::find(category, self.read_only, &self.scene.objects, resources.library);
+        self.doorways = Some(doorways.clone());
+        // The cells by how many cells from this one they are, this one first.
+        let cells: Vec<PlacedDoorways> = match &self.dungeon_context {
+            Some(context) => std::iter::once(PlacedDoorways { spot: (0, 0), doorways })
+                .chain(context.cells.iter().map(|cell| cell.doorways.clone()))
+                .collect(),
+            None => Vec::new(),
+        };
         let mut objects = self.scene.objects.clone();
         let checked = objects.len();
         objects.extend(context.into_iter().flatten().cloned());
         let found = find_unclosed_openings(
             &objects,
             checked,
-            context.is_none(),
+            &cells,
+            1,
             resources.library,
             resources.catalog,
             &mut self.open_faces,
         );
         self.unclosed = found.unwrap_or_default();
+        self.unclosed.retain(|opening| !(self.read_only && opening.is_inside_cell((0, 0))));
         self.unclosed_checked = Some((key, now));
     }
 
+    /// Outlines the face a model being placed snaps to.
     fn draw_snap_face(&self, painter: &egui::Painter, projection: &ViewportProjection) {
         let Some(face) = &self.viewport.snap_face else { return };
         let corners: Option<Vec<egui::Pos2>> =
@@ -946,7 +1030,7 @@ impl RoomEditor {
     fn context_cell_under(&self, ndc: Vec2, aspect_ratio: f32, library: &mut Arena2Library) -> Option<usize> {
         let context = self.dungeon_context.as_ref()?;
         let ray = self.camera.ray_through(ndc, aspect_ratio);
-        let settings = &self.view_settings;
+        let settings = &self.view_options.dungeons;
         let options = PickOptions {
             ignore_back_faces: settings.cull_back_faces,
             include_models: settings.show_models,
@@ -980,7 +1064,7 @@ impl RoomEditor {
         library: &mut Arena2Library,
     ) -> Option<usize> {
         let ray = self.camera.ray_through(ndc, aspect_ratio);
-        let settings = &self.view_settings;
+        let settings = &self.view_options.dungeons;
         let options = PickOptions {
             ignore_back_faces: settings.cull_back_faces,
             include_models: settings.show_models,
@@ -1101,46 +1185,6 @@ impl RoomEditor {
         }
     }
 
-    /// Draws a green box around the placed prefab under the pointer
-    /// (`hovered_prefab`) and around each selected one.
-    fn draw_prefab_boxes(
-        &self,
-        painter: &egui::Painter,
-        projection: &ViewportProjection,
-        hovered_prefab: &[usize],
-        library: &mut Arena2Library,
-    ) {
-        let mut instances: Vec<u32> = Vec::new();
-        for index in hovered_prefab.iter().copied().chain(self.selected_indices()) {
-            if let Some(member) = self.scene.objects.get(index).and_then(|object| object.prefab.as_ref()) {
-                if !instances.contains(&member.instance) {
-                    instances.push(member.instance);
-                }
-            }
-        }
-        for instance in instances {
-            let members = self.scene.prefab_members(instance);
-            let Some((minimum, maximum)) = self.scene.bounds_of(&members, library) else { continue };
-            let corners = crate::scene::box_corners(
-                minimum - Vec3::splat(PREFAB_BOX_MARGIN),
-                maximum + Vec3::splat(PREFAB_BOX_MARGIN),
-            );
-            let width = if hovered_prefab.first().is_some_and(|&index| members.contains(&index)) {
-                2.5_f32
-            } else {
-                1.5_f32
-            };
-            for (start, end) in BOX_EDGES {
-                let (Some(start), Some(end)) =
-                    (projection.world_to_screen(corners[start]), projection.world_to_screen(corners[end]))
-                else {
-                    continue;
-                };
-                painter.line_segment([start, end], egui::Stroke::new(width, PREFAB_COLOR));
-            }
-        }
-    }
-
     /// Finds where a ray through `ndc` meets the room (or the grid plane if it misses every model).
     fn placement_surface_point(
         &self,
@@ -1150,7 +1194,7 @@ impl RoomEditor {
     ) -> Option<Vec3> {
         let ray = self.camera.ray_through(ndc, aspect_ratio);
         let options = PickOptions {
-            ignore_back_faces: self.view_settings.cull_back_faces,
+            ignore_back_faces: self.view_options.dungeons.cull_back_faces,
             include_models: true,
             include_flats: false,
             include_lights: false,

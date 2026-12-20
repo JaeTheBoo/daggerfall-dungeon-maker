@@ -24,8 +24,15 @@
 //! Daggerfall's insides stand an exit just inside each door, facing it:
 //! [`exit_placement`] stands a model with an exit that way.
 //!
+//! What the user calls a part, the placed prefab it belongs to and the object
+//! list it is in are the editor's only: the records have no room for them, so
+//! they are kept beside them ([`PartNote`]), saved in the project and left
+//! out of what is exported.
+//!
 //! The game counts each list of an inside in a byte, so it holds at most
 //! [`MAX_INSIDE_RECORDS`] of each; changes past that are refused.
+
+use std::collections::HashMap;
 
 use glam::{IVec3, Quat, Vec3};
 
@@ -38,7 +45,9 @@ use crate::buildings::{
     door_boxes, door_facing, outside_doors, stored_interior_scene, OutsideDoor, INTERIOR_DOOR_MODELS,
 };
 use crate::catalog::PEOPLE_FLAT_ARCHIVES;
-use crate::scene::{default_model_object_name, ModelData, Scene, SceneObject, SceneObjectKind};
+use crate::scene::{
+    default_model_object_name, ModelData, ObjectFolder, PrefabMember, Scene, SceneObject, SceneObjectKind,
+};
 
 /// Most models, flats, people and inside doors an inside can have each (the game counts them in a byte).
 pub const MAX_INSIDE_RECORDS: usize = 255;
@@ -132,13 +141,81 @@ impl InsidePart {
             Self::Person(index) => (3, index),
         }
     }
+
+    /// The part `places` before it in its list.
+    fn moved_up(self, places: usize) -> Self {
+        match self {
+            Self::Model(index) => Self::Model(index - places),
+            Self::Door(index) => Self::Door(index - places),
+            Self::Flat(index) => Self::Flat(index - places),
+            Self::Person(index) => Self::Person(index - places),
+        }
+    }
+}
+
+/// What the editor keeps of a part of an inside for the user, as it does of
+/// the objects of a dungeon cell (see [`SceneObject`]). The game never sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartNote {
+    pub part: InsidePart,
+    /// The name the user gave it.
+    pub name: Option<String>,
+    /// The placed prefab it is part of, whose parts are selected, moved and
+    /// deleted together until it is broken up.
+    pub prefab: Option<PrefabMember>,
+    /// The object list the user put it in.
+    pub folder: Option<ObjectFolder>,
+}
+
+impl PartNote {
+    fn is_empty(&self) -> bool {
+        self.name.is_none() && self.prefab.is_none() && self.folder.is_none()
+    }
+}
+
+impl RmbObjects {
+    /// What the editor keeps of `part`, if anything.
+    pub fn note(&self, part: InsidePart) -> Option<&PartNote> {
+        self.notes.iter().find(|note| note.part == part)
+    }
+
+    /// Changes what the editor keeps of `part` with `change`.
+    pub fn change_note(&mut self, part: InsidePart, change: impl FnOnce(&mut PartNote)) {
+        let place = self.notes.iter().position(|note| note.part == part);
+        let mut note = match place {
+            Some(place) => self.notes.remove(place),
+            None => PartNote { part, name: None, prefab: None, folder: None },
+        };
+        change(&mut note);
+        if !note.is_empty() {
+            // Kept in the order of the parts, so the same notes always compare equal.
+            let place = self.notes.partition_point(|other| other.part.order() < part.order());
+            self.notes.insert(place, note);
+        }
+    }
+
+    /// A number no prefab placed in the inside uses yet.
+    pub fn new_prefab_instance(&self) -> u32 {
+        let instances = self.notes.iter().filter_map(|note| note.prefab.as_ref());
+        instances.map(|member| member.instance).max().unwrap_or(0) + 1
+    }
 }
 
 /// The inside `inside` laid out as Daggerfall Unity lays it out (see
-/// [`stored_interior_scene`]), with what each of its objects comes from.
+/// [`stored_interior_scene`]), with what each of its objects comes from. The
+/// objects have the names, prefabs and object lists the user gave them.
 pub fn inside_scene(inside: &RmbObjects, library: &mut Arena2Library) -> (Scene, Vec<InsidePart>) {
-    let scene = stored_interior_scene(&inside.to_interior(), library);
-    (scene, inside_parts(inside))
+    let mut scene = stored_interior_scene(&inside.to_interior(), library);
+    let parts = inside_parts(inside);
+    for (object, part) in scene.objects.iter_mut().zip(&parts) {
+        let Some(note) = inside.note(*part) else { continue };
+        if let Some(name) = &note.name {
+            object.name = name.clone();
+        }
+        object.prefab = note.prefab.clone();
+        object.folder = note.folder.clone();
+    }
+    (scene, parts)
 }
 
 /// What each object of `inside` laid out comes from, in the order of [`inside_scene`]'s objects.
@@ -293,11 +370,18 @@ pub fn set_part_yaw(inside: &mut RmbObjects, part: InsidePart, degrees: f32) {
     }
 }
 
-/// Takes `parts` out of `inside` together. The parts after each in its list move up.
+/// Takes `parts` out of `inside` together. The parts after each in its list
+/// move up, and what the editor keeps of them with them.
 pub fn remove_parts(inside: &mut RmbObjects, parts: &[InsidePart]) {
     let mut sorted = parts.to_vec();
     sorted.sort_by_key(|part| std::cmp::Reverse(part.order()));
     sorted.dedup();
+    inside.notes.retain(|note| !sorted.contains(&note.part));
+    for note in &mut inside.notes {
+        let (list, index) = note.part.order();
+        let before = sorted.iter().map(|part| part.order()).filter(|&(of, at)| of == list && at < index);
+        note.part = note.part.moved_up(before.count());
+    }
     for part in sorted {
         match part {
             InsidePart::Model(index) if index < inside.models.len() => {
@@ -470,6 +554,31 @@ impl RmbData {
         };
         move_part(inside, copy, offset);
         Ok(copy)
+    }
+
+    /// Adds copies of `parts` inside building `building`, moved by `offset`
+    /// (see [`Self::duplicate_inside_part`]), and returns them. Copies keep
+    /// their names and object lists; copied prefabs are placed prefabs of their own.
+    pub fn duplicate_inside_parts(
+        &mut self,
+        building: usize,
+        parts: &[InsidePart],
+        offset: Vec3,
+    ) -> Result<Vec<InsidePart>, String> {
+        let mut prefabs: HashMap<u32, u32> = HashMap::new();
+        let mut copies = Vec::with_capacity(parts.len());
+        for &part in parts {
+            let copy = self.duplicate_inside_part(building, part, offset)?;
+            copies.push(copy);
+            let inside = self.inside_mut(building)?;
+            let Some(mut note) = inside.note(part).cloned() else { continue };
+            if let Some(member) = note.prefab.as_mut() {
+                let unused = inside.new_prefab_instance();
+                member.instance = *prefabs.entry(member.instance).or_insert(unused);
+            }
+            inside.change_note(copy, |copied| *copied = PartNote { part: copy, ..note });
+        }
+        Ok(copies)
     }
 
     /// Makes `inside` (another building's, say) the inside of building
@@ -686,6 +795,53 @@ mod tests {
         }
         assert!((inside.to_interior().models[2].yaw_degrees.rem_euclid(360.0) - 90.0).abs() < 0.01);
         assert!(!data.has_shared_record_offsets());
+    }
+
+    #[test]
+    fn names_prefabs_and_lists_follow_their_parts() {
+        let mut data = sample();
+        let prefab = PrefabMember { instance: 3, name: "Corner".to_string() };
+        let folder = ObjectFolder { id: 1, name: "By the door".to_string() };
+        let inside = &mut data.buildings[0].interior;
+        assert_eq!(inside.new_prefab_instance(), 1);
+        for part in [InsidePart::Flat(0), InsidePart::Model(1)] {
+            inside.change_note(part, |note| note.prefab = Some(prefab.clone()));
+        }
+        inside.change_note(InsidePart::Person(0), |note| note.name = Some("Innkeeper".to_string()));
+        inside.change_note(InsidePart::Model(1), |note| note.folder = Some(folder.clone()));
+        // Kept in the order of the parts, however they were added.
+        let noted: Vec<InsidePart> = inside.notes.iter().map(|note| note.part).collect();
+        assert_eq!(noted, [InsidePart::Model(1), InsidePart::Flat(0), InsidePart::Person(0)]);
+
+        // Copies of the prefab are a prefab of their own, in the same list.
+        let copied = [InsidePart::Model(1), InsidePart::Flat(0), InsidePart::Person(0)];
+        let copies = data.duplicate_inside_parts(0, &copied, Vec3::X).unwrap();
+        assert_eq!(copies, [InsidePart::Model(2), InsidePart::Flat(1), InsidePart::Person(1)]);
+        let inside = &mut data.buildings[0].interior;
+        let instance = |inside: &RmbObjects, part| inside.note(part)?.prefab.as_ref().map(|it| it.instance);
+        assert_eq!(instance(inside, copies[0]), Some(4));
+        assert_eq!(instance(inside, copies[1]), Some(4));
+        assert_eq!(instance(inside, InsidePart::Model(1)), Some(3));
+        assert_eq!(inside.note(copies[0]).unwrap().folder.as_ref(), Some(&folder));
+        assert_eq!(inside.note(copies[2]).unwrap().name.as_deref(), Some("Innkeeper"));
+
+        // The parts after one taken out move up, and their notes with them.
+        remove_parts(inside, &[InsidePart::Model(0), InsidePart::Flat(0)]);
+        assert_eq!(instance(inside, InsidePart::Model(0)), Some(3));
+        assert_eq!(instance(inside, InsidePart::Model(1)), Some(4));
+        assert_eq!(instance(inside, InsidePart::Flat(0)), Some(4));
+        assert_eq!(inside.notes.len(), 5);
+
+        // So they do when every copy of a model is taken out of the cell.
+        let room = data.add_inside_model(0, 31006, Vec3::ZERO, 0.0, 0.0).unwrap();
+        data.buildings[0].interior.change_note(room, |note| note.name = Some("Hall".to_string()));
+        assert_eq!(data.remove_model(41005), 2);
+        let inside = &mut data.buildings[0].interior;
+        assert_eq!(inside.note(InsidePart::Model(0)).unwrap().name.as_deref(), Some("Hall"));
+
+        // Nothing left to keep of a part leaves no note.
+        inside.change_note(InsidePart::Model(0), |note| note.name = None);
+        assert!(inside.note(InsidePart::Model(0)).is_none());
     }
 
     #[test]

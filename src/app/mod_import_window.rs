@@ -1,5 +1,5 @@
 //! The window that brings a Daggerfall Unity mod (`.dfmod`) into the
-//! project (**File > Import Daggerfall Unity mod…**): it lists what the mod
+//! project (**Import > Import Daggerfall Unity mod…**): it lists what the mod
 //! holds that a project can use, each with a tick box, and brings in what is
 //! ticked (see [`crate::dfmod::import`]), with what the ticked items need of
 //! the mod: the cells its locations are built with, and the models and
@@ -13,14 +13,12 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui;
 
+use super::tick_list::{show_section, show_window, Part, Section, WARNING_COLOUR};
 use crate::arena2::{Arena2Library, REGION_NAMES};
 use crate::custom_models::CustomModelLibrary;
 use crate::dfmod::borrowed::{BorrowedModel, BorrowedModels};
 use crate::dfmod::import::{ImportChoice, ModNeeds};
 use crate::dfmod::{ModArchive, ModContents};
-
-/// Rows listed under each heading before "Show all" is needed.
-const SHOWN_ROWS: usize = 400;
 
 /// A mod opened for import, and what the user ticked of it.
 pub struct ModImportWindow {
@@ -47,16 +45,6 @@ pub struct ModImportWindow {
 pub enum ModImportAction {
     Import,
     Cancel,
-}
-
-/// One list of the window: its heading, what it holds, and the ticks.
-struct Section<'rows> {
-    heading: &'static str,
-    /// What comes in because something ticked needs it.
-    needed: &'rows [bool],
-    hover: &'static str,
-    rows: Vec<String>,
-    flags: &'rows mut Vec<bool>,
 }
 
 impl ModImportWindow {
@@ -131,147 +119,152 @@ impl ModImportWindow {
     /// Draws the window. Returns what the user did, if anything.
     pub fn show(&mut self, context: &egui::Context) -> Option<ModImportAction> {
         self.take_found(context);
+        let needed = match &self.needed {
+            Some((ticks, needed)) if *ticks == self.choice => needed.clone(),
+            _ => {
+                let needed = self.final_choice();
+                self.needed = Some((self.choice.clone(), needed.clone()));
+                needed
+            }
+        };
         let mut action = None;
-        let mut open = true;
         let title = format!("Import {}", self.archive.title);
-        let screen = context.screen_rect();
-        egui::Window::new(title)
-            .id(egui::Id::new("mod_import_window"))
-            .open(&mut open)
-            .default_size([560.0, 620.0_f32.min(screen.height() - 80.0)])
-            .max_height(screen.height() - 60.0)
-            .resizable(true)
-            .collapsible(false)
-            .show(context, |ui| {
-                ui.label(egui::RichText::new(self.archive.path.display().to_string()).weak().small());
-                let contents = &self.contents;
-                let total = contents.dungeon_cells.len()
-                    + contents.outdoor_cells.len()
-                    + contents.buildings.len()
-                    + contents.locations.len()
-                    + contents.models.len()
-                    + contents.images.len();
-                if total == 0 {
-                    ui.add_space(8.0);
-                    ui.label(
-                        "This mod holds nothing a project can use: no locations, dungeon or outdoor blocks, \
-                         replaced buildings, models or images. (It may change the game with scripts only.)",
-                    );
-                    ui.add_space(8.0);
-                    if ui.button("Close").clicked() {
-                        action = Some(ModImportAction::Cancel);
-                    }
-                    return;
-                }
-                ui.label(
-                    "Tick what to bring into your project; it goes into a folder named after the mod. What the \
-                     ticked items need of the mod comes too: the cells its locations are built with, and the \
-                     models and images its cells use.",
-                );
-                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width(f32::INFINITY));
+        let open = show_window(context, "mod_import_list", &title, |ui, part| match part {
+            Part::Heading => self.show_heading(ui),
+            Part::Lists => {
+                self.show_warnings(ui);
                 let search = self.search.trim().to_lowercase();
-                let needed = match &self.needed {
-                    Some((ticks, needed)) if *ticks == self.choice => needed.clone(),
-                    _ => {
-                        let needed = self.final_choice();
-                        self.needed = Some((self.choice.clone(), needed.clone()));
-                        needed
-                    }
-                };
-                let sections = self.sections(&needed);
-                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 70.0).show(
-                    ui,
-                    |ui| {
-                        for (index, section) in sections.into_iter().enumerate() {
-                            show_section(ui, index, section, &search);
-                        }
-                    },
-                );
-                if let Some((_, count)) = &self.finding {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!(
-                            "Looking in your other mods for {count} models its cells use that neither it nor \
-                             Daggerfall has…"
-                        ));
-                    });
+                self.show_lists(ui, &needed, &search);
+            }
+            Part::Buttons => {
+                if let Some(done) = self.show_buttons(ui, &needed) {
+                    action = Some(done);
                 }
-                // Models of mods not imported stay out: which mod has them.
-                let mut not_imported: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
-                for model in &self.not_imported {
-                    not_imported.entry(model.mod_title.as_str()).or_default().push(model.id);
-                }
-                for (title, ids) in not_imported {
-                    let (models, are) = match ids.len() {
-                        1 => ("model", "is"),
-                        _ => ("models", "are"),
-                    };
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 190, 90),
-                        format!(
-                            "{} {models} its cells use {are} in {title}, which you have not imported ({}): left out, \
-                             so what stands on them may float. To have them, import them from {title} first, then \
-                             this mod.",
-                            ids.len(),
-                            id_list(&ids)
-                        ),
-                    );
-                }
-                if !self.not_found.is_empty() {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 190, 90),
-                        format!(
-                            "{} models its cells use are in neither it, Daggerfall nor any mod beside it ({}): \
-                             they will be missing.",
-                            self.not_found.len(),
-                            id_list(&self.not_found)
-                        ),
-                    );
-                }
-                if !self.contents.problems.is_empty() {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 190, 90),
-                        format!(
-                            "{} of its files could not be read: {}{}",
-                            self.contents.problems.len(),
-                            self.contents.problems.iter().take(3).cloned().collect::<Vec<_>>().join("; "),
-                            if self.contents.problems.len() > 3 { "; …" } else { "" }
-                        ),
-                    );
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let count = |flags: &[bool]| flags.iter().filter(|&&flag| flag).count();
-                    let chosen = count(&needed.dungeon_cells)
-                        + count(&needed.outdoor_cells)
-                        + count(&needed.buildings)
-                        + count(&needed.locations)
-                        + count(&needed.models)
-                        + count(&needed.images)
-                        + count(&needed.borrowed_models);
-                    let searching = self.finding.is_some();
-                    let import = ui
-                        .add_enabled(chosen > 0 && !searching, egui::Button::new(format!("Import {chosen} items")))
-                        .on_disabled_hover_text(match searching {
-                            true => "Still looking in your other mods for the models its cells use",
-                            false => "Tick something to bring in",
-                        });
-                    if import.clicked() {
-                        action = Some(ModImportAction::Import);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        action = Some(ModImportAction::Cancel);
-                    }
-                });
-            });
+            }
+        });
         if !open {
             action = Some(ModImportAction::Cancel);
         }
         action
     }
 
-    /// The window's lists; `needed` is what comes in for the ticks.
-    fn sections<'window>(&'window mut self, needed: &'window ImportChoice) -> Vec<Section<'window>> {
+    /// Whether the mod holds nothing a project can use.
+    fn is_empty(&self) -> bool {
+        let contents = &self.contents;
+        contents.dungeon_cells.is_empty()
+            && contents.outdoor_cells.is_empty()
+            && contents.buildings.is_empty()
+            && contents.locations.is_empty()
+            && contents.models.is_empty()
+            && contents.images.is_empty()
+    }
+
+    fn show_heading(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new(self.archive.path.display().to_string()).weak().small());
+        if self.is_empty() {
+            ui.label(
+                "This mod holds nothing a project can use: no locations, dungeon or outdoor blocks, \
+                 replaced buildings, models or images. (It may change the game with scripts only.)",
+            );
+            return;
+        }
+        ui.label(
+            "Tick what to bring into your project; it goes into a folder named after the mod. What the \
+             ticked items need of the mod comes too: the cells its locations are built with, and the \
+             models and images its cells use.",
+        );
+        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width(f32::INFINITY));
+    }
+
+    /// What will be missing of what comes in. (Above the lists, where it
+    /// scrolls with them: there can be a lot of it.)
+    fn show_warnings(&self, ui: &mut egui::Ui) {
+        // Models of mods not imported stay out: which mod has them.
+        let mut not_imported: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+        for model in &self.not_imported {
+            not_imported.entry(model.mod_title.as_str()).or_default().push(model.id);
+        }
+        for (title, ids) in not_imported {
+            let (models, are) = match ids.len() {
+                1 => ("model", "is"),
+                _ => ("models", "are"),
+            };
+            ui.colored_label(
+                WARNING_COLOUR,
+                format!(
+                    "{} {models} its cells use {are} in {title}, which you have not imported ({}): left out, \
+                     so what stands on them may float. To have them, import them from {title} first, then \
+                     this mod.",
+                    ids.len(),
+                    id_list(&ids)
+                ),
+            );
+        }
+        if !self.not_found.is_empty() {
+            ui.colored_label(
+                WARNING_COLOUR,
+                format!(
+                    "{} models its cells use are in neither it, Daggerfall nor any mod beside it ({}): \
+                     they will be missing.",
+                    self.not_found.len(),
+                    id_list(&self.not_found)
+                ),
+            );
+        }
+        if !self.contents.problems.is_empty() {
+            ui.colored_label(
+                WARNING_COLOUR,
+                format!(
+                    "{} of its files could not be read: {}{}",
+                    self.contents.problems.len(),
+                    self.contents.problems.iter().take(3).cloned().collect::<Vec<_>>().join("; "),
+                    if self.contents.problems.len() > 3 { "; …" } else { "" }
+                ),
+            );
+        }
+    }
+
+    /// Draws the buttons. Returns what the user did, if anything.
+    fn show_buttons(&self, ui: &mut egui::Ui, needed: &ImportChoice) -> Option<ModImportAction> {
+        if self.is_empty() {
+            return ui.button("Close").clicked().then_some(ModImportAction::Cancel);
+        }
+        let mut action = None;
+        let count = |flags: &[bool]| flags.iter().filter(|&&flag| flag).count();
+        let chosen = count(&needed.dungeon_cells)
+            + count(&needed.outdoor_cells)
+            + count(&needed.buildings)
+            + count(&needed.locations)
+            + count(&needed.models)
+            + count(&needed.images)
+            + count(&needed.borrowed_models);
+        let searching = self.finding.is_some();
+        let import = ui
+            .add_enabled(chosen > 0 && !searching, egui::Button::new(format!("Import {chosen} items")))
+            .on_disabled_hover_text(match searching {
+                true => "Still looking in your other mods for the models its cells use",
+                false => "Tick something to bring in",
+            });
+        if import.clicked() {
+            action = Some(ModImportAction::Import);
+        }
+        if ui.button("Cancel").clicked() {
+            action = Some(ModImportAction::Cancel);
+        }
+        if let Some((_, count)) = &self.finding {
+            ui.spinner();
+            ui.add(
+                egui::Label::new(format!("Looking in your other mods for {count} models its cells use…"))
+                    .truncate(),
+            )
+            .on_hover_text("Models its cells use that neither it nor Daggerfall has");
+        }
+        action
+    }
+
+    /// Draws the lists; `needed` is what comes in for the ticks, and only
+    /// rows holding `search` are listed.
+    fn show_lists(&mut self, ui: &mut egui::Ui, needed: &ImportChoice, search: &str) {
         let contents = &self.contents;
         let region = |index: usize| REGION_NAMES.get(index).copied().unwrap_or("unknown region");
         let locations: Vec<String> = contents
@@ -290,86 +283,90 @@ impl ModImportWindow {
                 format!("{}   ·   {kind}   ·   {}, {place}", location.name, region(location.region_index))
             })
             .collect();
-        let dungeon_cells = contents.dungeon_cells.iter().map(|cell| cell.name.clone()).collect();
-        let outdoor_cells = contents.outdoor_cells.iter().map(|cell| cell.name.clone()).collect();
-        let buildings = contents
+        let dungeon_cells: Vec<String> =
+            contents.dungeon_cells.iter().map(|cell| cell.name.clone()).collect();
+        let outdoor_cells: Vec<String> =
+            contents.outdoor_cells.iter().map(|cell| cell.name.clone()).collect();
+        let buildings: Vec<String> = contents
             .buildings
             .iter()
             .map(|building| format!("{}, building {}", building.block, building.record + 1))
             .collect();
-        let models =
+        let models: Vec<String> =
             contents.models.iter().map(|model| format!("{}   ·   {}", model.id, model.path)).collect();
-        let images = contents
+        let images: Vec<String> = contents
             .images
             .iter()
             .map(|image| format!("Archive {}, record {}", image.texture.archive, image.texture.record))
             .collect();
-        let borrowed = self
+        let borrowed: Vec<String> = self
             .borrowed
             .iter()
             .map(|model| format!("{}   ·   from {}", model.id, model.mod_title))
             .collect();
 
-        vec![
+        for section in [
             Section {
                 heading: "Locations",
                 needed: &needed.locations,
-                hover: "Dungeons (locations with a dungeon) and settlements the mod adds, or puts in place of \
+                explanation: "Dungeons (locations with a dungeon) and settlements the mod adds, or puts in place of \
                         Daggerfall's: each becomes a project dungeon or settlement, placed where the mod puts it",
-                rows: locations,
-                flags: &mut self.choice.locations,
+                rows: &locations,
+                ticked: &mut self.choice.locations,
             },
             Section {
                 heading: "Dungeon cells",
                 needed: &needed.dungeon_cells,
-                hover: "Dungeon blocks (RDB) the mod has: each becomes a cell of your project",
-                rows: dungeon_cells,
-                flags: &mut self.choice.dungeon_cells,
+                explanation: "Dungeon blocks (RDB) the mod has: each becomes a cell of your project",
+                rows: &dungeon_cells,
+                ticked: &mut self.choice.dungeon_cells,
             },
             Section {
                 heading: "Outdoor cells",
                 needed: &needed.outdoor_cells,
-                hover: "Outdoor blocks (RMB) the mod has: each becomes an outdoor cell of your project",
-                rows: outdoor_cells,
-                flags: &mut self.choice.outdoor_cells,
+                explanation: "Outdoor blocks (RMB) the mod has: each becomes an outdoor cell of your project",
+                rows: &outdoor_cells,
+                ticked: &mut self.choice.outdoor_cells,
             },
             Section {
                 heading: "Replaced buildings",
                 needed: &needed.buildings,
-                hover: "Buildings of Daggerfall's outdoor blocks the mod replaces (outside and inside): each \
+                explanation: "Buildings of Daggerfall's outdoor blocks the mod replaces (outside and inside): each \
                         block comes in as an outdoor cell of your project with its buildings replaced",
-                rows: buildings,
-                flags: &mut self.choice.buildings,
+                rows: &buildings,
+                ticked: &mut self.choice.buildings,
             },
             Section {
                 heading: "Models",
                 needed: &needed.models,
-                hover: "The mod's models (prefabs named after a model id): each becomes an imported model, under \
+                explanation: "The mod's models (prefabs named after a model id): each becomes an imported model, under \
                         Custom Models in the asset palette. Those the cells brought in use come with them",
-                rows: models,
-                flags: &mut self.choice.models,
+                rows: &models,
+                ticked: &mut self.choice.models,
             },
             Section {
                 heading: "Models of other mods",
                 needed: &needed.borrowed_models,
-                hover: "Models its cells use that neither it nor Daggerfall has, found in mods you imported \
+                explanation: "Models its cells use that neither it nor Daggerfall has, found in mods you imported \
                         before (such as the hills and cliffs of RMB Resource Pack): each becomes an imported model, \
                         or one imported before is used again. Those the cells brought in use come with them. \
                         Models of mods you have not imported stay out. The game shows them only while that mod \
                         is installed too",
-                rows: borrowed,
-                flags: &mut self.choice.borrowed_models,
+                rows: &borrowed,
+                ticked: &mut self.choice.borrowed_models,
             },
             Section {
                 heading: "Images",
                 needed: &needed.images,
-                hover: "The mod's images for texture archives Daggerfall does not have (flats, and models' \
+                explanation: "The mod's images for texture archives Daggerfall does not have (flats, and models' \
                         textures): kept so they show in the editor. Those the cells brought in use come with them. \
                         The game shows them only while this mod is installed",
-                rows: images,
-                flags: &mut self.choice.images,
+                rows: &images,
+                ticked: &mut self.choice.images,
             },
-        ]
+        ] {
+            show_section(ui, section, search);
+        }
     }
 }
 
@@ -381,45 +378,4 @@ fn id_list(ids: &[u32]) -> String {
         text.push_str(&format!(" and {} more", ids.len() - SHOWN));
     }
     text
-}
-
-/// Draws one list with its tick boxes, marking what comes in because something ticked needs it.
-fn show_section(ui: &mut egui::Ui, index: usize, section: Section<'_>, search: &str) {
-    let Section { heading, needed: needs, hover, rows, flags } = section;
-    if rows.is_empty() {
-        return;
-    }
-    let ticked = flags.iter().filter(|&&flag| flag).count();
-    let header = format!("{heading} ({ticked} of {} ticked)", rows.len());
-    egui::CollapsingHeader::new(header)
-        .id_salt(("mod_import_section", index))
-        .default_open(rows.len() <= 40)
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(hover).weak().small());
-            ui.horizontal(|ui| {
-                if ui.small_button("Tick all").clicked() {
-                    flags.fill(true);
-                }
-                if ui.small_button("Tick none").clicked() {
-                    flags.fill(false);
-                }
-            });
-            let mut shown = 0;
-            for (row, label) in rows.iter().enumerate() {
-                if !search.is_empty() && !label.to_lowercase().contains(search) {
-                    continue;
-                }
-                shown += 1;
-                if shown > SHOWN_ROWS {
-                    ui.label(egui::RichText::new("…and more: search to find them").weak());
-                    break;
-                }
-                let Some(flag) = flags.get_mut(row) else { continue };
-                let response = ui.checkbox(flag, label.as_str());
-                if !*flag && needs.get(row).copied().unwrap_or(false) {
-                    response.on_hover_text("Comes in anyway: something ticked needs it");
-                    ui.label(egui::RichText::new("   (needed)").weak().small());
-                }
-            }
-        });
 }

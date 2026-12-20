@@ -192,7 +192,7 @@ impl ModNeeds {
 }
 
 /// The models and flat texture archives `data` uses.
-fn rmb_uses(data: &RmbData) -> (Vec<u32>, Vec<u16>) {
+pub(crate) fn rmb_uses(data: &RmbData) -> (Vec<u32>, Vec<u16>) {
     let models = data.model_ids().into_iter().collect();
     let mut archives: Vec<u16> = data.flats.iter().map(|flat| flat.texture.archive).collect();
     for building in &data.buildings {
@@ -213,7 +213,8 @@ pub struct ImportTargets<'targets> {
     pub images: &'targets mut ImportedImages,
 }
 
-/// What an import brought in.
+/// What an import brought in, of a mod or of exported project files (see
+/// [`crate::project_files`]).
 #[derive(Default)]
 pub struct ImportReport {
     /// The folder of the project it went into.
@@ -222,8 +223,12 @@ pub struct ImportReport {
     pub settlements: usize,
     pub dungeon_cells: usize,
     pub outdoor_cells: usize,
+    /// Buildings brought in for their inside, each an outdoor cell of its own.
+    pub insides: usize,
     /// The models made, for the application to show.
     pub models: Vec<CustomModel>,
+    /// How many models were there already, just like those to bring in, and are used instead.
+    pub reused_models: usize,
     /// How many models came from other mods (made, or imported before and used again).
     pub borrowed_models: usize,
     pub images: usize,
@@ -241,6 +246,7 @@ impl ImportReport {
             (self.settlements, "settlement", "settlements"),
             (self.dungeon_cells, "cell", "cells"),
             (self.outdoor_cells, "outdoor cell", "outdoor cells"),
+            (self.insides, "interior", "interiors"),
             (self.models.len(), "model", "models"),
             (self.images, "image", "images"),
         ]
@@ -254,6 +260,13 @@ impl ImportReport {
                 "{} {} of other mods",
                 self.borrowed_models,
                 if self.borrowed_models == 1 { "model" } else { "models" }
+            ));
+        }
+        if self.reused_models > 0 {
+            parts.push(format!(
+                "{} {} you had already",
+                self.reused_models,
+                if self.reused_models == 1 { "model" } else { "models" }
             ));
         }
         match parts.is_empty() {
@@ -568,7 +581,7 @@ fn import_model(
 }
 
 /// Gives every model of `data` its id among the imported models, if it has one.
-fn remap_rmb_models(data: &mut RmbData, new_model: &impl Fn(u32) -> u32) {
+pub(crate) fn remap_rmb_models(data: &mut RmbData, new_model: &impl Fn(u32) -> u32) {
     for model in &mut data.models {
         model.model_id = new_model(model.model_id);
     }
@@ -582,7 +595,7 @@ fn remap_rmb_models(data: &mut RmbData, new_model: &impl Fn(u32) -> u32) {
 }
 
 /// `name`, or a variant of it no item of `project` has.
-fn unique_name(project: &Project, name: &str) -> String {
+pub(crate) fn unique_name(project: &Project, name: &str) -> String {
     match project.has_item_named(name) {
         true => project.copy_name(name),
         false => name.to_string(),

@@ -41,6 +41,10 @@ const MAX_SEARCH_MATCHES: usize = 200;
 /// Name given to new folders.
 const NEW_FOLDER_NAME: &str = "New folder";
 
+/// What the buttons for a random dungeon do.
+pub const RANDOM_DUNGEON_HINT: &str =
+    "Makes a dungeon of random cells that fit together, closed on every side";
+
 /// What the main window is showing, so the panel can highlight it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpenedItem {
@@ -74,6 +78,8 @@ pub enum PanelAction {
     Duplicate(ItemId),
     /// A new, empty room or dungeon was added to the project; open it.
     Created(ItemId),
+    /// Make a random dungeon (the application asks for what is wanted first).
+    RandomDungeon,
     /// Delete a room or dungeon (the application asks first).
     Delete(ItemId),
 }
@@ -177,7 +183,10 @@ impl PanelSection {
 
 /// What the panel shows, remembered between runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PanelView {
+    /// Whether the panel is shown.
+    pub is_open: bool,
     pub section: PanelSection,
     /// Whether Daggerfall's own dungeons or cells are listed above the project's.
     pub show_daggerfall: bool,
@@ -185,15 +194,13 @@ pub struct PanelView {
 
 impl Default for PanelView {
     fn default() -> Self {
-        Self { section: PanelSection::default(), show_daggerfall: true }
+        Self { is_open: true, section: PanelSection::default(), show_daggerfall: true }
     }
 }
 
 /// State of the project panel.
 pub struct ProjectPanel {
-    /// Whether the panel is shown.
-    pub is_open: bool,
-    /// The section shown and whether Daggerfall's items are listed.
+    /// Whether the panel is shown, the section shown and whether Daggerfall's items are listed.
     pub view: PanelView,
     /// The item open when the panel was last drawn, to switch to its section when another opens.
     last_opened: Option<OpenedItem>,
@@ -222,7 +229,6 @@ pub struct ProjectPanel {
 impl Default for ProjectPanel {
     fn default() -> Self {
         Self {
-            is_open: true,
             view: PanelView::default(),
             last_opened: None,
             search_text: String::new(),
@@ -380,7 +386,7 @@ impl ProjectPanel {
         custom_names: &CustomNames,
         opened: Option<&OpenedItem>,
     ) -> Option<PanelAction> {
-        if !self.is_open {
+        if !self.view.is_open {
             return None;
         }
         let mut action = None;
@@ -417,7 +423,9 @@ impl ProjectPanel {
             });
             self.show_daggerfall_toggle(ui);
             self.show_mode_toggle(ui);
-            self.show_section_choice(ui);
+            if self.show_section_choice(ui) {
+                action = Some(PanelAction::RandomDungeon);
+            }
             let kind = match self.view.section {
                 PanelSection::Dungeons => Some("dungeon"),
                 PanelSection::Cells => Some("cell"),
@@ -483,7 +491,8 @@ impl ProjectPanel {
                         ui.add_space(6.0);
                         let hint = match section {
                             PanelSection::Dungeons => {
-                                "Your dungeons appear here. Change one of Daggerfall's dungeons to make a copy."
+                                "Your dungeons appear here. Name a new one above, make one of random cells with \
+                                 Random…, or change one of Daggerfall's dungeons to make a copy."
                             }
                             PanelSection::Settlements => {
                                 "Your settlements appear here. Name a new one above, or change one of \
@@ -600,8 +609,9 @@ impl ProjectPanel {
     }
 
     /// Draws the choice of what the half shown lists: dungeons or cells, or
-    /// settlements, outdoor cells or interiors.
-    fn show_section_choice(&mut self, ui: &mut egui::Ui) {
+    /// settlements, outdoor cells or interiors. With dungeons listed, the
+    /// button for a random dungeon stands at its right; returns whether it was clicked.
+    fn show_section_choice(&mut self, ui: &mut egui::Ui) -> bool {
         let sections: &[(PanelSection, &str, &str)] = if self.view.section.is_outdoor() {
             &[
                 (
@@ -634,7 +644,15 @@ impl ProjectPanel {
                     self.view.section = section;
                 }
             }
-        });
+            let at_right = egui::Layout::right_to_left(egui::Align::Center);
+            self.view.section == PanelSection::Dungeons
+                && ui
+                    .with_layout(at_right, |ui| {
+                        ui.button("Random…").on_hover_text(RANDOM_DUNGEON_HINT).clicked()
+                    })
+                    .inner
+        })
+        .inner
     }
 
     /// Draws the search field with a **+** button that creates an empty
@@ -1497,6 +1515,7 @@ fn show_drag_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::headless::{self, click, find_text};
     use crate::project::{CellCategory, DungeonLocation, ProjectDungeon, ProjectRoom};
 
     fn room(project: &mut Project, name: &str) -> ProjectEntry {
@@ -1591,5 +1610,27 @@ mod tests {
         // Kinds in the game's order, unknown ones last.
         assert_eq!(panel.outdoor_kinds, [("Tavern", vec![1, 3]), ("Farm", vec![2]), ("Other", vec![0])]);
         assert!(PanelSection::OutdoorCells.is_outdoor() && !PanelSection::Cells.is_outdoor());
+    }
+
+    #[test]
+    fn the_button_for_a_random_dungeon_is_beside_the_dungeons() {
+        let context = egui::Context::default();
+        let (mut panel, mut project) = (ProjectPanel::default(), Project::default());
+        let mut draw = |panel: &mut ProjectPanel, events: &[egui::Event]| {
+            let mut action = None;
+            let texts = headless::draw(&context, events, |context| {
+                let asked = panel.show(context, &mut project, "Test", &CustomNames::default(), None);
+                action = asked.or(action.take());
+            });
+            (texts, action)
+        };
+        let (texts, _) = draw(&mut panel, &[]);
+        let row = find_text(&texts, "Cells").unwrap().y;
+        let button = find_text(&texts, "Random…").expect("the button is shown");
+        assert!((button.y - row).abs() < 4.0, "{button:?} is in the row at {row}");
+        let (_, action) = draw(&mut panel, &click(button, egui::PointerButton::Primary));
+        assert_eq!(action, Some(PanelAction::RandomDungeon));
+        panel.view.section = PanelSection::Cells;
+        assert!(find_text(&draw(&mut panel, &[]).0, "Random…").is_none());
     }
 }

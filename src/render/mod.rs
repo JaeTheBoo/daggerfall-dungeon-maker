@@ -76,13 +76,16 @@ const HIGHLIGHTED_EXIT_BOX_COLOR: Vec4 = Vec4::new(1.0, 0.85, 0.55, 1.0);
 /// Colour of the boxes round dungeons' entrances, and of the highlighted ones.
 const DUNGEON_ENTRANCE_BOX_COLOR: Vec4 = Vec4::new(0.95, 0.15, 0.15, 1.0);
 const HIGHLIGHTED_DUNGEON_ENTRANCE_BOX_COLOR: Vec4 = Vec4::new(1.0, 0.6, 0.6, 1.0);
+/// Colour of the box where a dungeon cell is expected to have a doorway but has none.
+const EXPECTED_DOORWAY_BOX_COLOR: Vec4 = Vec4::new(0.35, 0.7, 1.0, 1.0);
 /// Spacing of the floor grid, in world units (128 native units).
 const GRID_SPACING: f32 = RDB_BLOCK_SIDE / 16.0;
 /// How far the grid extends beyond the room on every side, in grid cells.
 const GRID_MARGIN_CELLS: i32 = 8;
 
 /// Which parts of the scene the viewport draws.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ViewSettings {
     /// Hide faces pointing away from the camera, so rooms can be seen into from outside.
     pub cull_back_faces: bool,
@@ -198,8 +201,9 @@ pub struct FrameRequest<'frame> {
     /// switches off (when [`ViewSettings::show_switched_off_doors`] is on).
     pub warned_objects: &'frame [usize],
     /// Boxes round the entrances of buildings that can be entered (green),
-    /// round the exits inside a building (orange) and round dungeons'
-    /// entrances (red).
+    /// round the exits inside a building (orange), round dungeons' entrances
+    /// (red) and round a dungeon cell's doorways (green, or blue where one is
+    /// expected but missing).
     pub entrance_boxes: &'frame [EntranceBox],
     /// Whether to draw with the game's lighting, and which.
     pub lighting: GameLighting,
@@ -224,6 +228,11 @@ pub enum EntranceKind {
     Exit,
     /// Into a dungeon: red.
     DungeonEntrance,
+    /// Out of a dungeon cell into the one beside it, by one of the standard
+    /// doorways ([`crate::doorways`]): green.
+    Doorway,
+    /// Where a dungeon cell is expected to have such a doorway but has none: blue.
+    ExpectedDoorway,
 }
 
 /// Whose textures a model is drawn with.
@@ -911,8 +920,9 @@ fn build_helper_lines(library: &mut Arena2Library, request: &FrameRequest<'_>) -
     let highlighted = request.entrance_boxes.iter().filter(|entrance| entrance.highlighted);
     for entrance in entrances.chain(highlighted) {
         let color = match (entrance.kind, entrance.highlighted) {
-            (EntranceKind::Entrance, false) => ENTRANCE_BOX_COLOR,
-            (EntranceKind::Entrance, true) => HIGHLIGHTED_ENTRANCE_BOX_COLOR,
+            (EntranceKind::Entrance | EntranceKind::Doorway, false) => ENTRANCE_BOX_COLOR,
+            (EntranceKind::Entrance | EntranceKind::Doorway, true) => HIGHLIGHTED_ENTRANCE_BOX_COLOR,
+            (EntranceKind::ExpectedDoorway, _) => EXPECTED_DOORWAY_BOX_COLOR,
             (EntranceKind::Exit, false) => EXIT_BOX_COLOR,
             (EntranceKind::Exit, true) => HIGHLIGHTED_EXIT_BOX_COLOR,
             (EntranceKind::DungeonEntrance, false) => DUNGEON_ENTRANCE_BOX_COLOR,

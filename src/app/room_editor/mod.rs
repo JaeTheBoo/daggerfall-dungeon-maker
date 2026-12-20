@@ -8,7 +8,9 @@
 //! The objects of a placed prefab (see [`crate::prefabs`]) are always selected
 //! together: selecting one selects them all, so they move, turn, copy and
 //! delete as one. Their own properties cannot be changed until the prefab is
-//! broken up (**Break Prefab** in their right-click menu).
+//! broken up (**Break Prefab** in their right-click menu). **Combine Objects**
+//! there makes the models of a prefab, or of any several objects, one custom
+//! model (see [`crate::combine`]).
 //!
 //! The outliner lists the object lists the user made (folders, see
 //! [`ObjectFolder`]) first, then the rest of the objects by the quarter of the
@@ -19,16 +21,20 @@ pub(super) mod asset_palette;
 pub use asset_palette::CustomModelRequest;
 mod history;
 mod panels;
+pub(super) use panels::object_display_name;
 mod viewport;
+pub(super) use viewport::draw_prefab_boxes;
 
 use eframe::{egui, egui_wgpu};
 use glam::Vec3;
 
 use super::project_panel::OpenedItem;
-use super::viewport_tools::EditorResources;
+use super::viewport_tools::{EditorResources, UnclosedOpening};
+use crate::app::view_options::ViewOptions;
 use crate::arena2::{Arena2Library, DoorKind, RDB_BLOCK_SIDE};
 use crate::camera::OrbitCamera;
-use crate::dungeon_textures::DungeonIdentity;
+use crate::doorways::{expects_doorways, CellDoorways, Doorway, PlacedDoorways};
+use crate::dungeon_textures::{uses_dungeon_textures, DungeonIdentity};
 use crate::encounters::{enemy_chances, DungeonType, EncounterTable, EnemyChance};
 use crate::project::CellCategory;
 use crate::render::{RoomOutline, ViewSettings, ViewportTarget};
@@ -116,7 +122,8 @@ pub struct RoomEditor {
     /// any other way ends the multiple selection.
     selection_set: Vec<usize>,
     camera: OrbitCamera,
-    view_settings: ViewSettings,
+    /// How it is drawn: the program's options, as they were when it was last drawn.
+    view_options: ViewOptions,
     snap: SnapSettings,
     history: EditHistory,
     /// Object currently being edited in the properties panel, so a drag records one undo step.
@@ -149,9 +156,11 @@ pub struct RoomEditor {
     /// Open faces of the models placed or being placed, for snapping, by model id.
     open_faces: std::collections::HashMap<u32, std::sync::Arc<[crate::connectors::OpenFace]>>,
     /// Openings of the cell's models that lead to empty space, shown as yellow panes.
-    unclosed: Vec<crate::connectors::UnclosedFace>,
+    unclosed: Vec<UnclosedOpening>,
     /// What the openings were last checked for (a hash of the objects), and when.
     unclosed_checked: Option<(u64, f64)>,
+    /// The cell's doorways on its edge, found along with those openings.
+    doorways: Option<CellDoorways>,
     /// The dungeon selected under "Used in", whose other cells are shown faded around this one.
     selected_dungeon: Option<OpenedItem>,
     /// The dungeon and layout place this cell was opened at, so the cells around
@@ -241,6 +250,8 @@ pub struct ContextCell {
     pub label: String,
     /// Its place in the dungeon's layout.
     pub layout_index: usize,
+    /// Its doorways, and where it is counted in cells from the edited one.
+    pub doorways: PlacedDoorways,
 }
 
 /// How long a finished preview stays in its end state before everything returns.
@@ -260,8 +271,27 @@ pub struct UsedInEntry {
     pub item: OpenedItem,
 }
 
+/// Where the objects of a right-click menu are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuPlace {
+    /// A dungeon cell.
+    Cell,
+    /// The inside of a building of an outdoor cell, whose objects have no actions.
+    Inside,
+}
+
+impl MenuPlace {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cell => "cell",
+            Self::Inside => "inside",
+        }
+    }
+}
+
 /// What the right-click menu of an object offers.
 pub(super) struct ObjectMenuInfo {
+    place: MenuPlace,
     name: String,
     /// Whether the object can have an action (models and flats).
     can_tie: bool,
@@ -271,12 +301,42 @@ pub(super) struct ObjectMenuInfo {
     prefab: Option<String>,
     /// How many objects are selected (a prefab counts all of its objects).
     selected: usize,
+    /// How many of them are models.
+    selected_models: usize,
     /// Whether the selected objects can become a prefab: several, not all one prefab already.
     can_create_prefab: bool,
     /// Whether the menu can rename what is selected: one object, or one prefab.
     can_rename: bool,
     /// The name of the object list the object is in, if it is in one.
     folder: Option<String>,
+}
+
+impl ObjectMenuInfo {
+    /// What the menu of object `index` of `scene` offers with the objects
+    /// `selected`, `selected_models` of which are models.
+    pub fn of(
+        scene: &Scene,
+        index: usize,
+        selected: &[usize],
+        selected_models: usize,
+        place: MenuPlace,
+        resources: &EditorResources<'_>,
+    ) -> Option<Self> {
+        let object = scene.objects.get(index)?;
+        let one_prefab = scene.as_one_prefab(selected).is_some();
+        Some(Self {
+            place,
+            name: object_display_name(object, resources.custom_names, resources.catalog),
+            can_tie: object.can_have_action(),
+            triggered_by: scene.objects_triggering(object.id).len(),
+            prefab: object.prefab.as_ref().map(|member| member.name.clone()),
+            selected: selected.len(),
+            selected_models,
+            can_create_prefab: selected.len() > 1 && !one_prefab,
+            can_rename: selected.len() <= 1 || one_prefab,
+            folder: object.folder.as_ref().map(|folder| folder.name.clone()),
+        })
+    }
 }
 
 /// What is typed in an object's right-click menu, kept while it is open.
@@ -286,8 +346,62 @@ pub(super) struct ObjectMenuText {
     pub rename: String,
     /// The name of a new prefab.
     pub prefab_name: String,
+    /// The name of the model the selected objects are combined into.
+    pub combined_name: String,
     /// The name of a new object list.
     pub list_name: String,
+}
+
+impl ObjectMenuText {
+    /// The names the menu of object `index` of `scene` opens with: the one it
+    /// shows to rename the object (or its prefab), and those it offers for a
+    /// new prefab, model and object list made of the objects `selected`.
+    pub fn ready(
+        scene: &Scene,
+        index: Option<usize>,
+        selected: &[usize],
+        resources: &EditorResources<'_>,
+    ) -> Self {
+        Self {
+            rename: match index.and_then(|index| scene.objects.get(index)) {
+                Some(SceneObject { prefab: Some(member), .. }) => member.name.clone(),
+                Some(object) => object_display_name(object, resources.custom_names, resources.catalog),
+                None => String::new(),
+            },
+            prefab_name: resources.prefabs.new_name(),
+            // A prefab's model is called after it.
+            combined_name: match scene.as_one_prefab(selected) {
+                Some((member, _)) if !member.name.trim().is_empty() => member.name.trim().to_string(),
+                _ => crate::combine::new_name(resources.custom_models, resources.custom_names),
+            },
+            list_name: scene.new_folder_name(),
+        }
+    }
+
+    /// The name typed for a new prefab, or an unused one.
+    pub fn prefab_name(&self, resources: &EditorResources<'_>) -> String {
+        match self.prefab_name.trim() {
+            "" => resources.prefabs.new_name(),
+            name => name.to_string(),
+        }
+    }
+
+    /// The name typed for a combined model, or an unused one.
+    pub fn combined_name(&self, resources: &EditorResources<'_>) -> String {
+        match self.combined_name.trim() {
+            "" => crate::combine::new_name(resources.custom_models, resources.custom_names),
+            name => name.to_string(),
+        }
+    }
+
+    /// A new object list for `scene`, called as typed or by an unused name.
+    pub fn new_list(&self, scene: &Scene) -> ObjectFolder {
+        let name = match self.list_name.trim() {
+            "" => scene.new_folder_name(),
+            name => name.to_string(),
+        };
+        ObjectFolder { id: scene.new_folder_id(), name }
+    }
 }
 
 /// What the user chose in an object's right-click menu.
@@ -305,6 +419,8 @@ pub(super) enum ObjectMenuChoice {
     CreatePrefab,
     /// Turn the prefab the object is part of back into separate objects.
     BreakPrefab,
+    /// Make the selected models one custom model, called as typed in the menu.
+    CombineObjects,
     /// Put every object inside the box of what is selected in a new object list, called as typed.
     CreateObjectList,
     /// Take the selected objects out of their object lists.
@@ -345,7 +461,8 @@ pub(super) fn folder_menu(
     if ui.button("Select All").on_hover_text("Selects every object in the list").clicked() {
         choice = Some(FolderMenuChoice::SelectAll);
     }
-    let hover = "Removes the list; its objects stay in the cell, listed by the quarter they are in again";
+    let hover =
+        "Removes the list; its objects stay where they are, under the heading they would have without it";
     if ui.button("Delete List").on_hover_text(hover).clicked() {
         choice = Some(FolderMenuChoice::Delete);
     }
@@ -366,6 +483,7 @@ pub(super) fn object_menu(
 ) -> Option<ObjectMenuChoice> {
     let mut choice = None;
     let several = info.selected > 1;
+    let place = info.place.name();
     match &info.prefab {
         Some(prefab) => {
             ui.label(egui::RichText::new(format!("{PREFAB_MARK} Prefab: {prefab}")).color(PREFAB_COLOR));
@@ -411,7 +529,10 @@ pub(super) fn object_menu(
         choice = Some(ObjectMenuChoice::Duplicate);
     }
     let delete = egui::Button::new("Delete").shortcut_text("Del");
-    if ui.add(delete).on_hover_text(format!("Removes {what} from the cell; Ctrl+Z brings it back")).clicked()
+    if ui
+        .add(delete)
+        .on_hover_text(format!("Removes {what} from the {place}; Ctrl+Z brings it back"))
+        .clicked()
     {
         choice = Some(ObjectMenuChoice::Delete);
     }
@@ -438,13 +559,13 @@ pub(super) fn object_menu(
     });
     let hover = format!(
         "Puts every object whose middle is inside {within}, {included} included, in a new object list: a folder \
-         in the outliner, to keep the cell organised. The game never sees object lists."
+         in the outliner, to keep the {place} organised. The game never sees object lists."
     );
     if ui.button("Create Object List").on_hover_text(hover).clicked() {
         choice = Some(ObjectMenuChoice::CreateObjectList);
     }
     if let Some(folder) = &info.folder {
-        let hover = "Takes the selected objects out of their object lists; they stay in the cell";
+        let hover = format!("Takes the selected objects out of their object lists; they stay in the {place}");
         if ui.button(format!("Remove from {FOLDER_MARK} {folder}")).on_hover_text(hover).clicked() {
             choice = Some(ObjectMenuChoice::LeaveObjectList);
         }
@@ -458,7 +579,8 @@ pub(super) fn object_menu(
                 choice = Some(ObjectMenuChoice::BreakPrefab);
             }
         }
-        None if several => {}
+        // Nothing inside a building has an action.
+        None if several || info.place == MenuPlace::Inside => {}
         None => {
             ui.separator();
             if info.can_tie
@@ -488,13 +610,47 @@ pub(super) fn object_menu(
             ui.add(egui::TextEdit::singleline(&mut text.prefab_name).desired_width(140.0))
                 .on_hover_text("The name of the new prefab");
         });
+        let again = match info.place {
+            MenuPlace::Cell => "in any cell",
+            MenuPlace::Inside => "in any inside or dungeon cell",
+        };
         let hover = format!(
             "Groups the {} selected objects into a prefab, and adds it to the Prefabs tab of the asset palette \
-             to place again in any cell",
+             to place again {again}",
             info.selected
         );
         if ui.button("Create Prefab").on_hover_text(hover).clicked() {
             choice = Some(ObjectMenuChoice::CreatePrefab);
+        }
+    }
+    if several {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Model name");
+            ui.add(egui::TextEdit::singleline(&mut text.combined_name).desired_width(120.0))
+                .on_hover_text("The name of the new model");
+        });
+        let (separate, not_models) = match info.place {
+            MenuPlace::Cell => {
+                ("Flats, markers, lights, doors and models with actions", "flats, markers and lights")
+            }
+            MenuPlace::Inside => (
+                "Flats, markers, people, inside doors, rooms with an exit, shelves, containers and ladders",
+                "flats, markers, people and inside doors",
+            ),
+        };
+        let hover = format!(
+            "Makes the {} selected models one new model, adds it to the Custom Models tab of the asset palette and \
+             puts it in their place. It keeps the textures they are drawn with now. {separate} stay separate. \
+             Ctrl+Z brings the separate objects back.",
+            info.selected_models
+        );
+        let button = ui
+            .add_enabled(info.selected_models > 1, egui::Button::new("Combine Objects"))
+            .on_hover_text(hover)
+            .on_disabled_hover_text(format!("Needs at least two models: {not_models} cannot be combined"));
+        if button.clicked() {
+            choice = Some(ObjectMenuChoice::CombineObjects);
         }
     }
     // The menu stays open while a name is typed.
@@ -516,7 +672,7 @@ impl RoomEditor {
             selected_object: None,
             selection_set: Vec::new(),
             camera: OrbitCamera::default(),
-            view_settings: ViewSettings::default(),
+            view_options: ViewOptions::default(),
             snap: SnapSettings::default(),
             history: EditHistory::default(),
             property_edit_session: None,
@@ -537,6 +693,7 @@ impl RoomEditor {
             open_faces: std::collections::HashMap::new(),
             unclosed: Vec::new(),
             unclosed_checked: None,
+            doorways: None,
             selected_dungeon: None,
             scroll_to_selected_dungeon: false,
             home_placement: None,
@@ -591,6 +748,23 @@ impl RoomEditor {
     /// The project room's category, as the user may have changed it.
     pub fn cell_category(&self) -> Option<CellCategory> {
         self.cell_category
+    }
+
+    /// The cell's category: the one chosen for a project cell, or the one
+    /// Daggerfall's block name gives.
+    fn category(&self) -> Option<CellCategory> {
+        self.cell_category.or_else(|| CellCategory::of_block(&self.scene.block_name))
+    }
+
+    /// The doorways a cell of this category is expected to have, if they are
+    /// shown, and for each whether the cell has it.
+    fn expected_doorways(&self) -> Vec<(Doorway, bool)> {
+        let is_shown = self.view_options.show_expected_doorways.unwrap_or(!self.read_only);
+        if !is_shown || !self.category().is_some_and(expects_doorways) {
+            return Vec::new();
+        }
+        let open = self.doorways.as_ref().map(|doorways| doorways.open).unwrap_or_default();
+        Doorway::all().map(|doorway| (doorway, open.contains(doorway))).collect()
     }
 
     /// Sets the type of the dungeon the room is in, to preview what random enemy markers become.
@@ -819,35 +993,14 @@ impl RoomEditor {
         index: usize,
         resources: &EditorResources<'_>,
     ) -> Option<ObjectMenuInfo> {
-        let object = self.scene.objects.get(index)?;
         let selected = self.selected_indices();
-        Some(ObjectMenuInfo {
-            name: panels::object_display_name(object, resources.custom_names, resources.catalog),
-            can_tie: object.can_have_action(),
-            triggered_by: self.scene.objects_triggering(object.id).len(),
-            prefab: object.prefab.as_ref().map(|member| member.name.clone()),
-            selected: selected.len(),
-            can_create_prefab: selected.len() > 1 && self.selected_prefab().is_none(),
-            can_rename: selected.len() <= 1 || self.selected_prefab().is_some(),
-            folder: object.folder.as_ref().map(|folder| folder.name.clone()),
-        })
+        let models = selected.iter().filter(|&&index| self.is_model_object(index)).count();
+        ObjectMenuInfo::of(&self.scene, index, &selected, models, MenuPlace::Cell, resources)
     }
 
-    /// Gets the right-click menu of object `index` ready to open: the name it
-    /// shows to rename the object (or its prefab), and the one it offers a new prefab.
+    /// Gets the right-click menu of object `index` ready to open (see [`ObjectMenuText::ready`]).
     pub(super) fn prepare_object_menu(&mut self, index: Option<usize>, resources: &EditorResources<'_>) {
-        let object = index.and_then(|index| self.scene.objects.get(index));
-        self.menu_text = ObjectMenuText {
-            rename: match object {
-                Some(SceneObject { prefab: Some(member), .. }) => member.name.clone(),
-                Some(object) => {
-                    panels::object_display_name(object, resources.custom_names, resources.catalog)
-                }
-                None => String::new(),
-            },
-            prefab_name: resources.prefabs.new_name(),
-            list_name: self.scene.new_folder_name(),
-        };
+        self.menu_text = ObjectMenuText::ready(&self.scene, index, &self.selected_indices(), resources);
         self.rename_recorded = false;
     }
 
@@ -867,6 +1020,7 @@ impl RoomEditor {
             ObjectMenuChoice::RemoveActions => self.remove_actions_triggering(index, resources),
             ObjectMenuChoice::CreatePrefab => self.create_prefab(resources),
             ObjectMenuChoice::BreakPrefab => self.break_prefab(index),
+            ObjectMenuChoice::CombineObjects => self.combine_objects(resources),
             ObjectMenuChoice::CreateObjectList => self.create_object_list(index, resources),
             ObjectMenuChoice::LeaveObjectList => self.leave_object_lists(),
         }
@@ -930,10 +1084,7 @@ impl RoomEditor {
     /// The placed prefab that is selected, when the selection is exactly one
     /// prefab: its mark and its objects.
     pub(super) fn selected_prefab(&self) -> Option<(PrefabMember, Vec<usize>)> {
-        let selected = self.selected_indices();
-        let member = self.scene.objects.get(*selected.first()?)?.prefab.clone()?;
-        let members = self.scene.prefab_members(member.instance);
-        (members.len() == selected.len()).then_some((member, members))
+        self.scene.as_one_prefab(&self.selected_indices())
     }
 
     /// Makes the selected objects a prefab: adds it to the user's prefabs,
@@ -946,20 +1097,8 @@ impl RoomEditor {
             self.status_message = "Select at least two objects to make a prefab of them".to_string();
             return;
         }
-        let name = match self.menu_text.prefab_name.trim() {
-            "" => resources.prefabs.new_name(),
-            name => name.to_string(),
-        };
-        // Its base: the middle of the bottom of the box around the objects.
-        let base = match self.scene.bounds_of(&indices, resources.library) {
-            Some((minimum, maximum)) => {
-                Vec3::new((minimum.x + maximum.x) * 0.5, minimum.y, (minimum.z + maximum.z) * 0.5)
-            }
-            None => {
-                indices.iter().map(|&index| self.scene.objects[index].position).sum::<Vec3>()
-                    / indices.len() as f32
-            }
-        };
+        let name = self.menu_text.prefab_name(resources);
+        let base = prefab_base(&self.scene, &indices, resources.library);
         let objects: Vec<SceneObject> =
             indices.iter().map(|&index| self.scene.objects[index].clone()).collect();
         resources.prefabs.add(&name, &objects, base);
@@ -985,6 +1124,104 @@ impl RoomEditor {
             "Created the prefab {name} from {} objects; it is in the Prefabs tab of the asset palette",
             indices.len()
         );
+    }
+
+    /// Whether object `index` is a model.
+    fn is_model_object(&self, index: usize) -> bool {
+        self.scene
+            .objects
+            .get(index)
+            .is_some_and(|object| matches!(object.kind, SceneObjectKind::Model { .. }))
+    }
+
+    /// Makes the selected models one custom model, called as typed in the
+    /// right-click menu, and puts it in their place (one undo step). Objects
+    /// that cannot be part of it (see [`crate::combine::can_combine`]) stay as
+    /// they are; those of a prefab stay a prefab, with the new model. In a
+    /// read-only cell the model is only added to the user's custom models.
+    fn combine_objects(&mut self, resources: &mut EditorResources<'_>) {
+        let selected = self.selected_indices();
+        let model_tags = resources.library.model_tags();
+        let mut indices: Vec<usize> = selected
+            .iter()
+            .copied()
+            .filter(|&index| crate::combine::can_combine(&self.scene, index, &model_tags, resources.library))
+            .collect();
+        indices.sort_unstable();
+        if indices.len() < 2 {
+            self.status_message =
+                "Nothing to combine: it takes at least two models that are not doors and have \
+                                   no action"
+                    .to_string();
+            return;
+        }
+        let name = self.menu_text.combined_name(resources);
+        // As the view draws them: with the textures of the dungeon the cell is shown in.
+        let textures = match self.dungeon_context {
+            Some(_) => resources.dungeon_textures(self.dungeon_identity.as_ref()),
+            None => None,
+        };
+        let drawn_with = |object: &SceneObject, texture| match textures.as_ref() {
+            Some(textures) if uses_dungeon_textures(object) => textures.apply(texture),
+            _ => texture,
+        };
+        let objects: Vec<&SceneObject> = indices.iter().map(|&index| &self.scene.objects[index]).collect();
+        let (model_id, base) = match resources.combine_models(&objects, drawn_with, &name, &self.title) {
+            Ok(made) => made,
+            Err(error) => {
+                self.status_message = format!("Could not combine the objects: {error}");
+                return;
+            }
+        };
+        self.palette.show_custom_models();
+
+        let mut message = format!(
+            "Combined {} models into {name}, under Custom Models in the asset palette",
+            indices.len()
+        );
+        let kept = selected.len() - indices.len();
+        if self.read_only {
+            message.push_str("; this cell is Daggerfall's own, so it stays as it was");
+            self.status_message = message;
+            return;
+        }
+        if kept > 0 {
+            message.push_str(&format!(
+                "; {kept} selected {} separate (flats, markers, lights, doors and models with actions do)",
+                if kept == 1 { "object stays" } else { "objects stay" }
+            ));
+        }
+        self.status_message = message;
+
+        // What is left of a prefab stays one, the new model with it.
+        let prefab = self.selected_prefab().filter(|_| kept > 0).map(|(member, _)| member);
+        let folder = shared_folder(&objects);
+        let combined = SceneObject {
+            id: self.scene.new_object_id(),
+            name: crate::scene::default_model_object_name(model_id),
+            group_index: quarter_of(base),
+            kind: SceneObjectKind::Model { model_id, data: Default::default() },
+            position: base,
+            rotation_degrees: Vec3::ZERO,
+            visible: true,
+            next: None,
+            scale: None,
+            prefab,
+            folder,
+        };
+        let mut removed = Vec::with_capacity(indices.len());
+        for &index in indices.iter().rev() {
+            removed.push((index, self.scene.objects.remove(index)));
+        }
+        let place = self.scene.objects.len();
+        self.scene.objects.push(combined);
+        // Undoing takes the new one away, then puts them back from the first place up.
+        let mut reverts = vec![SceneEdit::Remove { index: place }];
+        reverts.extend(removed.into_iter().rev().map(|(index, object)| SceneEdit::Insert { index, object }));
+        self.history.record(SceneEdit::Group(reverts));
+        self.property_edit_session = None;
+        self.select_objects(vec![place]);
+        self.viewport.selection_changed_in_viewport = true;
     }
 
     /// Renames object `index` (or the placed prefab it is part of) to the name
@@ -1021,58 +1258,17 @@ impl RoomEditor {
         self.status_message = format!("Renamed {what} to {}", name.trim());
     }
 
-    /// The objects whose middle is inside the box of what is selected (`index`
-    /// was right-clicked): one model's own box, turned with it, or the box
-    /// around a prefab or several objects. Only objects the view shows count;
-    /// prefabs the box reaches into come whole. Returns them, what was
-    /// selected first and `index` last, or `None` for a lone flat or light,
-    /// which has no box.
+    /// The objects inside the box of what is selected (see [`objects_within`]).
     fn objects_within(&self, index: usize, library: &mut Arena2Library) -> Option<Vec<usize>> {
-        let selected = self.selected_indices();
-        let object = self.scene.objects.get(index)?;
-        let contains: Box<dyn Fn(Vec3) -> bool> = match (selected.len(), &object.kind) {
-            (0 | 1, SceneObjectKind::Model { model_id, .. }) => {
-                let mesh = library.model(*model_id)?;
-                let to_local = object.model_matrix().inverse();
-                let (minimum, maximum) = (
-                    mesh.bounds_min - Vec3::splat(BOX_TOLERANCE),
-                    mesh.bounds_max + Vec3::splat(BOX_TOLERANCE),
-                );
-                Box::new(move |point| {
-                    let local = to_local.transform_point3(point);
-                    local.cmpge(minimum).all() && local.cmple(maximum).all()
-                })
-            }
-            (0 | 1, _) => return None,
-            _ => {
-                let (minimum, maximum) = self.scene.bounds_of(&selected, library)?;
-                let (minimum, maximum) =
-                    (minimum - Vec3::splat(BOX_TOLERANCE), maximum + Vec3::splat(BOX_TOLERANCE));
-                Box::new(move |point| point.cmpge(minimum).all() && point.cmple(maximum).all())
-            }
-        };
-        let mut found: Vec<usize> = selected;
-        for (other, candidate) in self.scene.objects.iter().enumerate() {
-            if !found.contains(&other)
-                && self.is_shown(candidate)
-                && contains(object_middle(candidate, library))
-            {
-                found.push(other);
-            }
-        }
-        found.retain(|&other| other != index);
-        found.push(index);
-        Some(self.with_whole_prefabs(found))
+        objects_within(&self.scene, self.selected_indices(), index, &self.view_options.dungeons, library)
     }
 
     /// Selects every object inside the box of what is selected (see
-    /// [`Self::objects_within`]); what was selected stays selected.
+    /// [`objects_within`]); what was selected stays selected.
     fn select_all_within(&mut self, index: usize, resources: &mut EditorResources<'_>) {
         let before = self.selected_indices().len().max(1);
         let Some(found) = self.objects_within(index, resources.library) else {
-            self.status_message =
-                "Only models have a box to select within; right-click a model, a prefab or several objects"
-                    .to_string();
+            self.status_message = NO_BOX_TO_SELECT_WITHIN.to_string();
             return;
         };
         let total = found.len();
@@ -1085,7 +1281,7 @@ impl RoomEditor {
     }
 
     /// Puts every object inside the box of what is selected (see
-    /// [`Self::objects_within`]; a lone flat or light on its own) in a new
+    /// [`objects_within`]; a lone flat or light on its own) in a new
     /// object list, called as typed in the right-click menu, and selects them.
     /// Objects already in a list move to the new one. One undo step.
     fn create_object_list(&mut self, index: usize, resources: &mut EditorResources<'_>) {
@@ -1094,16 +1290,12 @@ impl RoomEditor {
         if members.is_empty() || !self.can_edit() {
             return;
         }
-        let name = match self.menu_text.list_name.trim() {
-            "" => self.scene.new_folder_name(),
-            name => name.to_string(),
-        };
-        let folder = ObjectFolder { id: self.scene.new_folder_id(), name: name.clone() };
+        let folder = self.menu_text.new_list(&self.scene);
         self.record_replacements(&members);
         for &index in &members {
             self.scene.objects[index].folder = Some(folder.clone());
         }
-        self.status_message = format!("Made the object list {name} of {} objects", members.len());
+        self.status_message = format!("Made the object list {} of {} objects", folder.name, members.len());
         self.select_objects(members);
         self.viewport.selection_changed_in_viewport = true;
     }
@@ -1125,16 +1317,9 @@ impl RoomEditor {
         self.status_message = format!("Took {} objects out of their object lists", indices.len());
     }
 
-    /// Whether the view shows `object`: it is visible, and its kind is shown (View menu).
+    /// Whether the view shows `object` (see [`is_shown`]).
     pub(super) fn is_shown(&self, object: &SceneObject) -> bool {
-        let settings = &self.view_settings;
-        object.visible
-            && match object.kind {
-                SceneObjectKind::Model { .. } => settings.show_models,
-                SceneObjectKind::Flat { .. } if object.is_marker() => settings.show_markers,
-                SceneObjectKind::Flat { .. } => settings.show_flats,
-                SceneObjectKind::Light { .. } => settings.show_lights,
-            }
+        is_shown(object, &self.view_options.dungeons)
     }
 
     /// Turns the placed prefab object `index` is part of back into separate
@@ -1269,12 +1454,15 @@ impl RoomEditor {
     ///
     /// Call this after any top or bottom bars of the window have been added.
     pub fn show(&mut self, context: &egui::Context, resources: &mut EditorResources<'_>) {
+        self.view_options = *resources.view_options;
         self.outside_cell = (0..self.scene.objects.len())
             .map(|index| self.distance_outside_cell(index, resources.library))
             .collect();
         self.show_outliner(context, resources);
         self.show_properties(context, resources);
-        self.palette.show(context, self.id, resources);
+        if self.view_options.show_asset_palette {
+            self.palette.show(context, self.id, resources);
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(context, |ui| self.show_viewport(ui, resources));
@@ -1436,7 +1624,7 @@ impl RoomEditor {
     }
 
     /// Adds the View menu entries.
-    pub fn view_menu(&mut self, ui: &mut egui::Ui, library: &mut Arena2Library) {
+    pub fn view_menu(&mut self, ui: &mut egui::Ui, library: &mut Arena2Library, options: &mut ViewOptions) {
         if ui.add(egui::Button::new("Frame cell").shortcut_text("Home")).clicked() {
             self.frame_room(library);
             ui.close_menu();
@@ -1447,18 +1635,40 @@ impl RoomEditor {
             ui.close_menu();
         }
         ui.separator();
-        ui.checkbox(&mut self.palette.is_open, "Asset palette");
+        ui.checkbox(&mut options.show_asset_palette, "Asset palette");
         ui.separator();
-        view_settings_menu(ui, &mut self.view_settings);
+        view_settings_menu(ui, &mut options.dungeons);
+        let category = self.category().unwrap_or_default();
+        let mut is_shown = options.show_expected_doorways.unwrap_or(!self.read_only);
+        let more = match category {
+            CellCategory::Border => {
+                " No side of a border cell may lead to another side, or the player could walk out of the dungeon."
+            }
+            CellCategory::Special => " Special cells may join each other at places of their own instead.",
+            _ => "",
+        };
+        let changed = ui
+            .add_enabled(
+                expects_doorways(category),
+                egui::Checkbox::new(&mut is_shown, "Expected Doorways"),
+            )
+            .on_hover_text(format!(
+                "Boxes on the cell's edge where a cell of its category needs a doorway to join the cells beside \
+                 it, two on each side: green where the cell has one, blue where it does not yet.{more}"
+            ))
+            .on_disabled_hover_text("M cells have no doorways on their edge: they stand alone")
+            .changed();
+        if changed {
+            options.show_expected_doorways = Some(is_shown);
+        }
     }
 
     /// Frames the whole room.
     fn frame_room(&mut self, library: &mut Arena2Library) {
         match self.scene.bounds(library) {
             Some((minimum, maximum)) => self.camera.frame_bounds(minimum, maximum),
-            None => self
-                .camera
-                .frame_bounds(Vec3::new(0.0, -5.0, 0.0), Vec3::new(RDB_BLOCK_SIDE, 5.0, RDB_BLOCK_SIDE)),
+            // An empty cell: from the grid to its expected doorways.
+            None => self.camera.frame_bounds(Vec3::ZERO, Vec3::new(RDB_BLOCK_SIDE, 35.0, RDB_BLOCK_SIDE)),
         }
     }
 
@@ -1496,30 +1706,7 @@ impl RoomEditor {
             Some(primary) => vec![primary],
             None => Vec::new(),
         };
-        self.with_whole_prefabs(chosen)
-    }
-
-    /// `indices` with the rest of each placed prefab among them; the last one stays last.
-    fn with_whole_prefabs(&self, indices: Vec<usize>) -> Vec<usize> {
-        let in_prefab =
-            |index: &usize| self.scene.objects.get(*index).is_some_and(|object| object.prefab.is_some());
-        if !indices.iter().any(in_prefab) {
-            return indices;
-        }
-        let mut whole = Vec::with_capacity(indices.len());
-        for &index in &indices {
-            for member in self.scene.prefab_of(index) {
-                if !whole.contains(&member) {
-                    whole.push(member);
-                }
-            }
-        }
-        // The one chosen last leads a move (it lands on the snap grid), so it stays last.
-        if let Some(&last) = indices.last() {
-            whole.retain(|&index| index != last);
-            whole.push(last);
-        }
-        whole
+        self.scene.with_whole_prefabs(chosen)
     }
 
     /// Whether more than one object is selected; then they can only be moved.
@@ -1624,21 +1811,12 @@ impl RoomEditor {
             .or(self.selected_object)
             .filter(|&anchor| anchor < self.scene.objects.len());
         let order: Vec<usize> = self.outliner_sections().into_iter().flat_map(|(_, rows)| rows).collect();
-        let position = |row: usize| order.iter().position(|&other| other == row);
-        let (Some(anchor), Some(to)) = (anchor, position(index)) else {
+        let range = anchor.and_then(|anchor| rows_between(&order, &self.outliner_shown, anchor, index));
+        let Some(mut range) = range else {
             self.select_objects(vec![index]);
             self.set_selection_anchor(index);
             return true;
         };
-        let from = position(anchor).unwrap_or(to);
-        let mut range: Vec<usize> = order[from.min(to)..=from.max(to)]
-            .iter()
-            .copied()
-            .filter(|row| self.outliner_shown.contains(row) || *row == anchor)
-            .collect();
-        // The row clicked becomes the main selection.
-        range.retain(|&row| row != index);
-        range.push(index);
         if modifiers.command {
             let mut selection = self.selected_indices();
             selection.retain(|row| !range.contains(row));
@@ -1923,6 +2101,111 @@ impl RoomEditor {
 /// How far past a box an object's middle may be and still count as inside it, in world units.
 const BOX_TOLERANCE: f32 = 0.01;
 
+/// Why nothing can be selected within a lone flat or light.
+pub(super) const NO_BOX_TO_SELECT_WITHIN: &str =
+    "Only models have a box to select within; right-click a model, a prefab or several objects";
+
+/// The objects of `scene` whose middle is inside the box of what is
+/// `selected` (`index` was right-clicked): one model's own box, turned with
+/// it, or the box around a prefab or several objects. Only objects the view
+/// shows with `settings` count; prefabs the box reaches into come whole.
+/// Returns them, what was selected first and `index` last, or `None` for a
+/// lone flat or light, which has no box.
+pub(super) fn objects_within(
+    scene: &Scene,
+    selected: Vec<usize>,
+    index: usize,
+    settings: &ViewSettings,
+    library: &mut Arena2Library,
+) -> Option<Vec<usize>> {
+    let object = scene.objects.get(index)?;
+    let contains: Box<dyn Fn(Vec3) -> bool> = match (selected.len(), &object.kind) {
+        (0 | 1, SceneObjectKind::Model { model_id, .. }) => {
+            let mesh = library.model(*model_id)?;
+            let to_local = object.model_matrix().inverse();
+            let (minimum, maximum) =
+                (mesh.bounds_min - Vec3::splat(BOX_TOLERANCE), mesh.bounds_max + Vec3::splat(BOX_TOLERANCE));
+            Box::new(move |point| {
+                let local = to_local.transform_point3(point);
+                local.cmpge(minimum).all() && local.cmple(maximum).all()
+            })
+        }
+        (0 | 1, _) => return None,
+        _ => {
+            let (minimum, maximum) = scene.bounds_of(&selected, library)?;
+            let (minimum, maximum) =
+                (minimum - Vec3::splat(BOX_TOLERANCE), maximum + Vec3::splat(BOX_TOLERANCE));
+            Box::new(move |point| point.cmpge(minimum).all() && point.cmple(maximum).all())
+        }
+    };
+    let mut found: Vec<usize> = selected;
+    for (other, candidate) in scene.objects.iter().enumerate() {
+        if !found.contains(&other)
+            && is_shown(candidate, settings)
+            && contains(object_middle(candidate, library))
+        {
+            found.push(other);
+        }
+    }
+    found.retain(|&other| other != index);
+    found.push(index);
+    Some(scene.with_whole_prefabs(found))
+}
+
+/// Whether a view shows `object` with `settings`: it is visible, and its kind is shown (View menu).
+fn is_shown(object: &SceneObject, settings: &ViewSettings) -> bool {
+    object.visible
+        && match object.kind {
+            SceneObjectKind::Model { .. } => settings.show_models,
+            SceneObjectKind::Flat { .. } if object.is_marker() => settings.show_markers,
+            SceneObjectKind::Flat { .. } => settings.show_flats,
+            SceneObjectKind::Light { .. } => settings.show_lights,
+        }
+}
+
+/// The base of a prefab made of the objects `indices` of `scene`: the middle
+/// of the bottom of the box around them.
+pub(super) fn prefab_base(scene: &Scene, indices: &[usize], library: &mut Arena2Library) -> Vec3 {
+    match scene.bounds_of(indices, library) {
+        Some((minimum, maximum)) => {
+            Vec3::new((minimum.x + maximum.x) * 0.5, minimum.y, (minimum.z + maximum.z) * 0.5)
+        }
+        None => {
+            let objects = indices.iter().filter_map(|&index| scene.objects.get(index));
+            objects.map(|object| object.position).sum::<Vec3>() / indices.len().max(1) as f32
+        }
+    }
+}
+
+/// The object list `objects` are all in, if they are in one: what they are combined into joins it.
+pub(super) fn shared_folder(objects: &[&SceneObject]) -> Option<ObjectFolder> {
+    let folder = objects.first()?.folder.clone()?;
+    objects.iter().all(|object| object.folder.as_ref() == Some(&folder)).then_some(folder)
+}
+
+/// The rows of an outliner that Shift+click on `clicked` selects, itself
+/// last: those `shown` (not under a closed heading) from `anchor` to it, in
+/// the outliner's `order`. `None` if it is not in the outliner.
+pub(super) fn rows_between(
+    order: &[usize],
+    shown: &[usize],
+    anchor: usize,
+    clicked: usize,
+) -> Option<Vec<usize>> {
+    let position = |row: usize| order.iter().position(|&other| other == row);
+    let to = position(clicked)?;
+    let from = position(anchor).unwrap_or(to);
+    let mut range: Vec<usize> = order[from.min(to)..=from.max(to)]
+        .iter()
+        .copied()
+        .filter(|row| shown.contains(row) || *row == anchor)
+        .collect();
+    // The row clicked becomes the main selection.
+    range.retain(|&row| row != clicked);
+    range.push(clicked);
+    Some(range)
+}
+
 /// The middle of `object` in the cell: the middle of a model's box, or where a flat or light is.
 pub(super) fn object_middle(object: &SceneObject, library: &mut Arena2Library) -> Vec3 {
     match object.kind {
@@ -1935,7 +2218,7 @@ pub(super) fn object_middle(object: &SceneObject, library: &mut Arena2Library) -
 
 /// The name an object is given when its name is cleared: a model's default
 /// name (so it is listed by its model's name), a flat's description, or "Light".
-fn default_object_name(object: &SceneObject) -> String {
+pub(super) fn default_object_name(object: &SceneObject) -> String {
     match object.kind {
         SceneObjectKind::Model { model_id, .. } => crate::scene::default_model_object_name(model_id),
         SceneObjectKind::Flat { texture, .. } => crate::catalog::flat_description(texture),
@@ -1993,4 +2276,403 @@ pub fn view_settings_menu(ui: &mut egui::Ui, settings: &mut ViewSettings) {
     ui.checkbox(&mut settings.show_switched_off_doors, "Switched-off doors").on_hover_text(
         "Tints red the doors Daggerfall Unity switches off because they are within 1.4 m of another door",
     );
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    //! These read a real Daggerfall installation, as `tests/real_data.rs`
+    //! does: set `DAGGERFALL_ARENA2` to an `ARENA2` folder to run them;
+    //! without it they return at once.
+
+    use super::*;
+    use crate::catalog::AssetCatalog;
+    use crate::custom_models::CustomModelLibrary;
+    use crate::custom_names::CustomNames;
+    use crate::dungeon_textures::TextureSetting;
+    use crate::prefabs::PrefabLibrary;
+    use crate::scene::{LightData, ModelData};
+
+    /// What [`EditorResources`] borrows, with the custom models kept in a folder of the test's own.
+    pub(in crate::app) struct Shared {
+        pub library: Arena2Library,
+        pub catalog: AssetCatalog,
+        custom_names: CustomNames,
+        prefabs: PrefabLibrary,
+        custom_models: CustomModelLibrary,
+        texture_setting: TextureSetting,
+        pub view_options: ViewOptions,
+        folder: std::path::PathBuf,
+    }
+
+    impl Shared {
+        /// `None` if `DAGGERFALL_ARENA2` is not set.
+        pub fn open(name: &str) -> Option<Self> {
+            let arena2 = std::path::PathBuf::from(std::env::var_os("DAGGERFALL_ARENA2")?);
+            let folder = std::env::temp_dir().join(format!("ddm-combine-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            Some(Self {
+                library: Arena2Library::open(&arena2).expect("ARENA2 folder should load"),
+                catalog: AssetCatalog::default(),
+                custom_names: CustomNames::default(),
+                prefabs: PrefabLibrary::default(),
+                custom_models: CustomModelLibrary::open(folder.clone()).0,
+                texture_setting: TextureSetting::Standard,
+                view_options: ViewOptions::default(),
+                folder,
+            })
+        }
+
+        pub fn resources(&mut self) -> EditorResources<'_> {
+            EditorResources {
+                library: &mut self.library,
+                render_state: None,
+                renderer: None,
+                catalog: &self.catalog,
+                custom_names: &mut self.custom_names,
+                prefabs: &mut self.prefabs,
+                custom_models: &mut self.custom_models,
+                texture_setting: &mut self.texture_setting,
+                view_options: &mut self.view_options,
+                game_texture_mode: None,
+                unity: None,
+            }
+        }
+    }
+
+    impl Drop for Shared {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    #[test]
+    fn expected_doorways_show_where_a_cell_still_needs_one() {
+        use crate::app::headless::{self, click, find_text};
+        let Some(mut shared) = Shared::open("doorways") else { return };
+        let context = egui::Context::default();
+        // How many labels say where a doorway is missing, with the View menu always open beside the editor.
+        let mut draw = |editor: &mut RoomEditor, events: &[egui::Event]| {
+            let mut resources = shared.resources();
+            let texts = headless::draw(&context, events, |context| {
+                egui::SidePanel::left("menu")
+                    .show(context, |ui| editor.view_menu(ui, resources.library, resources.view_options));
+                editor.show(context, &mut resources);
+            });
+            let missing = texts.iter().filter(|(text, _)| text == "Expected doorway").count();
+            (missing, find_text(&texts, "Expected Doorways").expect("the View menu has it"))
+        };
+
+        // A new cell: every doorway is missing, if its category has them.
+        let root = std::path::PathBuf::from(std::env::var_os("DAGGERFALL_ARENA2").unwrap());
+        let library = &mut Arena2Library::open(&root).unwrap();
+        let mut editor = RoomEditor::new(Scene::default(), "New".into(), egui::Id::new("new"), library);
+        editor.set_cell_category(Some(CellCategory::Interior));
+        let (missing, checkbox) = draw(&mut editor, &[]);
+        assert_eq!(missing, 8);
+        for (category, expected) in [
+            (CellCategory::Border, 8),
+            (CellCategory::Variant, 0),
+            (CellCategory::Water, 8),
+            (CellCategory::Special, 8),
+        ] {
+            editor.set_cell_category(Some(category));
+            assert_eq!(draw(&mut editor, &[]).0, expected, "{category:?}");
+        }
+
+        // Daggerfall's own cell has them all, but shows them only when asked to.
+        let scene = Scene::from_rdb_block(&library.rdb_block("N0000004.RDB").unwrap());
+        let mut daggerfalls = RoomEditor::new(scene, "N4".into(), egui::Id::new("n4"), library);
+        daggerfalls.set_read_only(true);
+        draw(&mut daggerfalls, &[]);
+        assert!(daggerfalls.expected_doorways().is_empty());
+
+        // Once that was chosen, the choice holds for every cell.
+        let toggle = click(checkbox, egui::PointerButton::Primary);
+        assert_eq!(draw(&mut editor, &toggle).0, 0, "switched off");
+        let mut next = RoomEditor::new(Scene::default(), "Next".into(), egui::Id::new("next"), library);
+        next.set_cell_category(Some(CellCategory::Interior));
+        assert_eq!(draw(&mut next, &[]).0, 0, "also in the next cell");
+        assert_eq!(draw(&mut next, &toggle).0, 8, "and on again");
+        assert_eq!(draw(&mut editor, &[]).0, 8, "in the one already open too");
+        let mut editor = daggerfalls;
+        assert_eq!(draw(&mut editor, &[]).0, 0);
+        assert!(
+            editor.expected_doorways().len() == 8 && editor.expected_doorways().iter().all(|(_, is)| *is)
+        );
+
+        // Taking out the pieces that reach the north edge takes away its doorways.
+        let reaches_edge = |index: usize| {
+            editor.scene.bounds_of(&[index], library).is_some_and(|(_, high)| high.z > RDB_BLOCK_SIDE - 0.1)
+        };
+        let reaching: Vec<bool> = (0..editor.scene.objects.len()).map(reaches_edge).collect();
+        let mut reaching = reaching.into_iter();
+        editor.scene.objects.retain(|_| !reaching.next().unwrap());
+        // It is noticed within the time between two checks.
+        let frames = vec![egui::Event::PointerGone; 30];
+        assert!(draw(&mut editor, &frames).0 >= 2);
+        let north =
+            |(doorway, is_there): &(Doorway, bool)| doorway.side == crate::doorways::Side::North && !is_there;
+        assert_eq!(editor.expected_doorways().iter().filter(|expected| north(expected)).count(), 2);
+    }
+
+    #[test]
+    fn the_view_menus_choices_hold_for_the_next_cell() {
+        use crate::app::headless::{self, click, find_text};
+        let Some(mut shared) = Shared::open("cell-view-options") else { return };
+        let mut open = |id: &str| {
+            RoomEditor::new(Scene::default(), id.into(), egui::Id::new(id.to_string()), &mut shared.library)
+        };
+        let (mut first, mut next) = (open("first"), open("next"));
+        let context = egui::Context::default();
+        let mut resources = shared.resources();
+        let mut draw = |editor: &mut RoomEditor, events: &[egui::Event]| {
+            headless::draw(&context, events, |context| {
+                egui::SidePanel::left("menu")
+                    .show(context, |ui| editor.view_menu(ui, resources.library, resources.view_options));
+                editor.show(context, &mut resources);
+            })
+        };
+        let texts = draw(&mut first, &[]);
+        assert!(find_text(&texts, "Assets").is_some(), "the asset palette is shown");
+        for entry in ["Hide back faces (see into cells)", "Editor markers", "Asset palette"] {
+            let at = find_text(&texts, entry).unwrap();
+            draw(&mut first, &click(at, egui::PointerButton::Primary));
+        }
+        let texts = draw(&mut next, &[]);
+        assert!(find_text(&texts, "Assets").is_none(), "it stays hidden");
+        let settings = next.view_options.dungeons;
+        assert!(!settings.cull_back_faces && !settings.show_markers && settings.show_flats);
+    }
+
+    fn object(id: ObjectId, kind: SceneObjectKind, position: Vec3) -> SceneObject {
+        SceneObject {
+            id,
+            name: format!("Object {id}"),
+            group_index: 0,
+            kind,
+            position,
+            rotation_degrees: Vec3::ZERO,
+            visible: true,
+            next: None,
+            scale: None,
+            prefab: None,
+            folder: None,
+        }
+    }
+
+    fn model(id: ObjectId, model_id: u32, position: Vec3) -> SceneObject {
+        object(id, SceneObjectKind::Model { model_id, data: ModelData::default() }, position)
+    }
+
+    /// Two models of a Daggerfall cell that only stand there, and are not alike.
+    fn two_plain_models(library: &mut Arena2Library) -> [u32; 2] {
+        let scene = Scene::from_rdb_block(&library.rdb_block("N0000004.RDB").unwrap());
+        let tags = library.model_tags();
+        let mut found: Vec<u32> = Vec::new();
+        for (index, object) in scene.objects.iter().enumerate() {
+            if let SceneObjectKind::Model { model_id, .. } = object.kind {
+                if !found.contains(&model_id) && crate::combine::can_combine(&scene, index, &tags, library) {
+                    found.push(model_id);
+                }
+            }
+        }
+        [found[0], found[1]]
+    }
+
+    /// Every triangle corner of `objects` where they stand, with its normal,
+    /// its place on its image (0 to 1) and the colour of the first pixel of the
+    /// image it is drawn with: `drawn_with` gives its texture.
+    pub(in crate::app) fn corners(
+        objects: &[SceneObject],
+        drawn_with: impl Fn(&SceneObject, crate::arena2::TextureKey) -> crate::arena2::TextureKey,
+        library: &mut Arena2Library,
+    ) -> Vec<[f32; 11]> {
+        let mut all = Vec::new();
+        for object in objects {
+            let SceneObjectKind::Model { model_id, .. } = object.kind else { continue };
+            let mesh = library.model(model_id).unwrap();
+            let normals = object.model_matrix().inverse().transpose();
+            for part in &mesh.submeshes {
+                let image = library.texture_image(part.texture).unwrap();
+                let drawn = library.texture_image(drawn_with(object, part.texture)).unwrap();
+                for &index in &part.indices {
+                    let vertex = &part.vertices[index as usize];
+                    let point = object.model_matrix().transform_point3(vertex.position);
+                    let normal = normals.transform_vector3(vertex.normal).normalize_or_zero();
+                    let uv = vertex.uv_texels / glam::Vec2::new(image.width as f32, image.height as f32);
+                    let pixel = [0, 1, 2].map(|channel| f32::from(drawn.pixels[channel]));
+                    all.push([
+                        point.x, point.y, point.z, normal.x, normal.y, normal.z, uv.x, uv.y, pixel[0],
+                        pixel[1], pixel[2],
+                    ]);
+                }
+            }
+        }
+        all
+    }
+
+    /// Whether `first` and `second` hold the same triangles, in any order.
+    pub(in crate::app) fn same_triangles(first: &[[f32; 11]], second: &[[f32; 11]]) -> bool {
+        let mut left: Vec<&[[f32; 11]]> = second.chunks(3).collect();
+        first.len() == second.len()
+            && first.chunks(3).all(|triangle| {
+                let close = |other: &&[[f32; 11]]| {
+                    triangle.iter().flatten().zip(other.iter().flatten()).all(|(a, b)| (a - b).abs() < 2e-3)
+                };
+                left.iter().position(close).map(|index| left.swap_remove(index)).is_some()
+            })
+    }
+
+    #[test]
+    fn combining_objects_leaves_one_model_that_looks_the_same_and_can_be_undone() {
+        let Some(mut shared) = Shared::open("several") else { return };
+        let [first, second] = two_plain_models(&mut shared.library);
+        let mut turned = model(2, second, Vec3::new(14.3, 1.1, 20.7));
+        turned.rotation_degrees = Vec3::new(10.0, 35.0, 0.0);
+        turned.scale = Some(Vec3::new(1.5, 0.5, 2.0));
+        let light =
+            object(3, SceneObjectKind::Light { radius: 5.0, data: LightData::default() }, Vec3::splat(9.0));
+        // A lever-like model with an action, and the model it triggers, work one by one.
+        let mut acting = model(4, first, Vec3::new(30.0, 0.0, 5.0));
+        acting.tie_action_to(5);
+        let triggered = model(5, first, Vec3::new(35.0, 0.0, 5.0));
+        let before = vec![model(1, first, Vec3::new(10.0, 0.0, 20.0)), turned, light, acting, triggered];
+        let scene = Scene { block_name: "TEST.RDB".to_string(), objects: before.clone() };
+        let mut editor =
+            RoomEditor::new(scene, "Test".to_string(), egui::Id::new("test"), &mut shared.library);
+        let looks = corners(&before[..2], |_, own| own, &mut shared.library);
+
+        let mut resources = shared.resources();
+        editor.select_objects((0..5).collect());
+        editor.prepare_object_menu(Some(0), &resources);
+        assert_eq!(editor.menu_text.combined_name, "Combined 1");
+        let info = editor.object_menu_info(0, &resources).unwrap();
+        assert_eq!((info.selected, info.selected_models), (5, 4));
+        editor.menu_text.combined_name = " Rubble ".to_string();
+        editor.apply_object_menu(ObjectMenuChoice::CombineObjects, 0, &mut resources);
+
+        // One model stands in the place of the two; the light and the two that do something stay.
+        let ids: Vec<ObjectId> = editor.scene.objects.iter().map(|object| object.id).collect();
+        assert_eq!(ids, [3, 4, 5, 6], "{}", editor.status_message);
+        assert_eq!(editor.selected_indices(), [3]);
+        let [made] = resources.custom_models.models() else { panic!("one custom model is made") };
+        let (made_id, made_name) = (made.id, made.name.clone());
+        assert_eq!(made_name, "Rubble");
+        assert!(!made.from_mod_import);
+        assert_eq!(resources.custom_names.model_name(made_id), Some("Rubble"));
+        assert!(editor.scene.objects[3].is_model(made_id));
+        assert!(editor.scene.objects[3].has_default_model_name(), "listed by its model's name");
+        assert!(resources.library.custom_model_files(made_id).is_some(), "an export can carry it");
+        let combined = corners(&editor.scene.objects[3..], |_, own| own, resources.library);
+        assert!(same_triangles(&looks, &combined), "it looks as they did");
+
+        // Undone, the cell is as it was, and the model stays in the palette.
+        let after = editor.scene.objects.clone();
+        editor.undo();
+        assert_eq!(editor.scene.objects, before);
+        assert_eq!(resources.custom_models.models().len(), 1);
+        editor.redo();
+        assert_eq!(editor.scene.objects, after);
+
+        // Combined once more with another: a custom model can be part of one too.
+        editor.scene.objects.push(model(7, second, Vec3::new(20.0, 0.0, 20.0)));
+        let looks = corners(&editor.scene.objects[3..], |_, own| own, resources.library);
+        editor.select_objects(vec![3, 4]);
+        editor.prepare_object_menu(Some(4), &resources);
+        editor.apply_object_menu(ObjectMenuChoice::CombineObjects, 4, &mut resources);
+        assert_eq!(resources.custom_models.models().len(), 2, "{}", editor.status_message);
+        assert!(same_triangles(
+            &looks,
+            &corners(&editor.scene.objects[3..], |_, own| own, resources.library)
+        ));
+
+        // The saved files read back as the same models.
+        let (reopened, problems) = CustomModelLibrary::open(shared.folder.clone());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(reopened.models().len(), 2);
+    }
+
+    #[test]
+    fn combining_a_prefab_keeps_what_is_left_of_it_together() {
+        let Some(mut shared) = Shared::open("prefab") else { return };
+        let [first, second] = two_plain_models(&mut shared.library);
+        let light =
+            object(3, SceneObjectKind::Light { radius: 5.0, data: LightData::default() }, Vec3::splat(9.0));
+        let mut objects = vec![
+            model(1, first, Vec3::new(8.0, 0.0, 8.0)),
+            model(2, second, Vec3::new(12.0, 0.0, 8.0)),
+            light,
+        ];
+        let member = PrefabMember { instance: 4, name: "Shrine".to_string() };
+        for object in &mut objects {
+            object.prefab = Some(member.clone());
+        }
+        let scene = Scene { block_name: "TEST.RDB".to_string(), objects: objects.clone() };
+        let mut editor =
+            RoomEditor::new(scene, "Test".to_string(), egui::Id::new("test"), &mut shared.library);
+        let mut resources = shared.resources();
+
+        // One of Daggerfall's cells stays as it is, but the model is made, called after the prefab.
+        editor.set_read_only(true);
+        editor.select_objects(vec![0]);
+        editor.prepare_object_menu(Some(0), &resources);
+        editor.apply_object_menu(ObjectMenuChoice::CombineObjects, 0, &mut resources);
+        assert_eq!(editor.scene.objects, objects);
+        assert!(!editor.take_blocked_edit());
+        assert_eq!(resources.custom_models.models()[0].name, "Shrine");
+
+        // In a project cell the new model and the light are the prefab now.
+        editor.set_read_only(false);
+        editor.apply_object_menu(ObjectMenuChoice::CombineObjects, 0, &mut resources);
+        assert_eq!(editor.scene.objects.len(), 2);
+        assert!(editor.scene.objects.iter().all(|object| object.prefab.as_ref() == Some(&member)));
+        assert_eq!(editor.selected_indices().len(), 2);
+
+        // With one model left there is nothing to combine.
+        editor.apply_object_menu(ObjectMenuChoice::CombineObjects, 0, &mut resources);
+        assert_eq!(editor.scene.objects.len(), 2);
+        assert_eq!(resources.custom_models.models().len(), 2);
+        assert!(editor.status_message.starts_with("Nothing to combine"), "{}", editor.status_message);
+    }
+
+    #[test]
+    fn a_combined_model_keeps_the_textures_of_the_dungeon_it_was_made_in() {
+        let Some(mut shared) = Shared::open("textures") else { return };
+        let scene = Scene::from_rdb_block(&shared.library.rdb_block("N0000004.RDB").unwrap());
+        let textures = crate::dungeon_textures::DungeonTextures {
+            table: [319, 320, 322, 323, 324, 368],
+            climate_offset: 0,
+        };
+        let tags = shared.library.model_tags();
+        let plain: Vec<&SceneObject> = (0..scene.objects.len())
+            .filter(|&index| crate::combine::can_combine(&scene, index, &tags, &mut shared.library))
+            .map(|index| &scene.objects[index])
+            .collect();
+        let standard =
+            crate::combine::combine(&plain, |_, own| own, &shared.custom_models, &mut shared.library)
+                .unwrap();
+        let swapped = crate::combine::combine(
+            &plain,
+            |_, own| textures.apply(own),
+            &shared.custom_models,
+            &mut shared.library,
+        )
+        .unwrap();
+        // The same geometry and texture coordinates, drawn with the dungeon's images.
+        assert_eq!(standard.base, swapped.base);
+        let triangles = |made: &crate::combine::CombinedModel| {
+            made.submeshes.iter().map(|part| part.indices.len() / 3).sum::<usize>()
+        };
+        assert_eq!(triangles(&standard), triangles(&swapped));
+        let has = |made: &crate::combine::CombinedModel, archive: u16| {
+            made.submeshes.iter().any(|part| part.material.starts_with(&format!("TEXTURE.{archive:03} ")))
+        };
+        let standard_archive = crate::dungeon_textures::STANDARD_TABLE
+            .into_iter()
+            .zip(textures.table)
+            .find(|&(archive, _)| has(&standard, archive))
+            .expect("the cell is drawn with dungeon textures");
+        assert!(has(&swapped, standard_archive.1) && !has(&swapped, standard_archive.0));
+        println!("{} models combine into {} parts", plain.len(), standard.submeshes.len());
+    }
 }

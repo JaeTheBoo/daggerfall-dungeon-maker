@@ -10,6 +10,8 @@
 //! * a point where enemies can appear: `x,y,z`.
 //!
 //! Positions and rotations are in native units, as the game data stores them.
+//! The names, prefabs and object lists of an inside's parts, which the game
+//! data has no room for, are listed beside them (see [`PartNote`]).
 
 use glam::{IVec3, Vec3};
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,8 @@ use crate::arena2::{
     GroundTile, LocationBuilding, RmbBuildingRecord, RmbData, RmbDoorRecord, RmbFlatRecord, RmbModelRecord,
     RmbObjects, TextureKey, AUTOMAP_SIDE,
 };
+use crate::building_inside::{has_part, InsidePart, PartNote};
+use crate::scene::{ObjectFolder, PrefabMember};
 
 /// Ground tiles (and trees) along each side of a cell.
 const TILES: usize = 16;
@@ -76,6 +80,31 @@ struct ObjectsFile {
     people: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     doors: Vec<String>,
+    /// What the editor keeps of these for the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<NoteFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct NoteFile {
+    /// The part it is of: `model`, `door`, `flat` or `person`, and its place in that list, from 0.
+    part: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// The placed prefab it is part of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefab: Option<GroupFile>,
+    /// The object list it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    list: Option<GroupFile>,
+}
+
+/// A placed prefab or an object list.
+#[derive(Serialize, Deserialize)]
+struct GroupFile {
+    /// Tells it from the inside's others.
+    id: u32,
+    name: String,
 }
 
 impl OutdoorCellFile {
@@ -111,10 +140,13 @@ impl OutdoorCellFile {
             .town_map
             .iter()
             .flat_map(|row| {
-                (0..row.len() / 2).map(move |index| u8::from_str_radix(&row[index * 2..index * 2 + 2], 16))
+                // (By bytes: a character of a damaged row may take more than one.)
+                row.as_bytes().chunks(2).map(|pair| {
+                    std::str::from_utf8(pair).ok().and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                })
             })
-            .collect::<Result<Vec<u8>, _>>()
-            .map_err(|_| "a row of its town map is not in hex".to_string())?;
+            .collect::<Option<Vec<u8>>>()
+            .ok_or("a row of its town map is not in hex")?;
         if automap.len() != AUTOMAP_SIDE * AUTOMAP_SIDE {
             return Err(format!(
                 "its town map has {} of {} bytes",
@@ -197,11 +229,12 @@ impl ObjectsFile {
                     )
                 })
                 .collect(),
+            notes: objects.notes.iter().map(NoteFile::of).collect(),
         }
     }
 
     fn into_objects(self) -> Result<RmbObjects, String> {
-        Ok(RmbObjects {
+        let mut objects = RmbObjects {
             models: self.models.iter().map(|line| read_model(line)).collect::<Result<_, _>>()?,
             flats: self.flats.iter().map(|line| read_flat(line)).collect::<Result<_, _>>()?,
             spawn_points: self
@@ -211,7 +244,57 @@ impl ObjectsFile {
                 .collect::<Result<_, _>>()?,
             people: self.people.iter().map(|line| read_flat(line)).collect::<Result<_, _>>()?,
             doors: self.doors.iter().map(|line| read_door(line)).collect::<Result<_, _>>()?,
-        })
+            notes: Vec::new(),
+        };
+        for note in self.notes {
+            let part = read_part(&note.part).ok_or_else(|| format!("'{}' is not a part", note.part))?;
+            // A part taken out of the file by hand takes its note with it.
+            if has_part(&objects, part) {
+                objects.change_note(part, |kept| *kept = note.into_note(part));
+            }
+        }
+        Ok(objects)
+    }
+}
+
+impl NoteFile {
+    fn of(note: &PartNote) -> Self {
+        Self {
+            part: match note.part {
+                InsidePart::Model(index) => format!("model {index}"),
+                InsidePart::Door(index) => format!("door {index}"),
+                InsidePart::Flat(index) => format!("flat {index}"),
+                InsidePart::Person(index) => format!("person {index}"),
+            },
+            name: note.name.clone(),
+            prefab: note
+                .prefab
+                .as_ref()
+                .map(|member| GroupFile { id: member.instance, name: member.name.clone() }),
+            list: note.folder.as_ref().map(|folder| GroupFile { id: folder.id, name: folder.name.clone() }),
+        }
+    }
+
+    fn into_note(self, part: InsidePart) -> PartNote {
+        PartNote {
+            part,
+            name: self.name,
+            prefab: self.prefab.map(|prefab| PrefabMember { instance: prefab.id, name: prefab.name }),
+            folder: self.list.map(|list| ObjectFolder { id: list.id, name: list.name }),
+        }
+    }
+}
+
+/// The part written as [`NoteFile::part`] says.
+fn read_part(text: &str) -> Option<InsidePart> {
+    let (list, index) = text.split_once(' ')?;
+    let index = index.trim().parse().ok()?;
+    match list {
+        "model" => Some(InsidePart::Model(index)),
+        "door" => Some(InsidePart::Door(index)),
+        "flat" => Some(InsidePart::Flat(index)),
+        "person" => Some(InsidePart::Person(index)),
+        _ => None,
     }
 }
 
@@ -379,6 +462,20 @@ mod tests {
                         open_rotation: -3,
                         model_index: 2,
                     }],
+                    notes: vec![
+                        PartNote {
+                            part: InsidePart::Model(0),
+                            name: Some("Long table".to_string()),
+                            prefab: Some(PrefabMember { instance: 2, name: "Dining".to_string() }),
+                            folder: None,
+                        },
+                        PartNote {
+                            part: InsidePart::Person(0),
+                            name: None,
+                            prefab: Some(PrefabMember { instance: 2, name: "Dining".to_string() }),
+                            folder: Some(ObjectFolder { id: 5, name: "Guests".to_string() }),
+                        },
+                    ],
                 },
             }],
             models: vec![model],
@@ -390,6 +487,21 @@ mod tests {
         let text = serde_json::to_string_pretty(&OutdoorCellFile::of(&data)).unwrap();
         let read: OutdoorCellFile = serde_json::from_str(&text).unwrap();
         assert_eq!(read.into_data().unwrap(), data);
+
+        // A note of a part that is gone is left out, and one of no part named.
+        let read: OutdoorCellFile =
+            serde_json::from_str(&text.replace("\"person 0\"", "\"person 7\"")).unwrap();
+        assert_eq!(read.into_data().unwrap().buildings[0].interior.notes.len(), 1);
+        let read: OutdoorCellFile =
+            serde_json::from_str(&text.replace("\"person 0\"", "\"lamp 0\"")).unwrap();
+        assert!(read.into_data().unwrap_err().contains("lamp 0"));
+
+        // Rows of the town map that are not in hex, even cut within a character.
+        for row in ["zz", "0é", "é0"] {
+            let mut file = OutdoorCellFile::of(&data);
+            file.town_map[3] = row.repeat(32);
+            assert!(file.into_data().unwrap_err().contains("not in hex"), "{row}");
+        }
 
         // A damaged record is named.
         data.ground.pop();

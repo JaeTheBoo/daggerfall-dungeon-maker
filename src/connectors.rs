@@ -78,6 +78,15 @@ impl OpenFace {
         Vec2::new(along(axes[0]), along(axes[1]))
     }
 
+    /// Whether the middle of `other` lies in this face, both facing the same way.
+    pub fn holds(&self, other: &Self) -> bool {
+        let to_other = other.center - self.center;
+        self.normal.dot(other.normal) > 0.99
+            && to_other.dot(self.normal).abs() <= CELL_EDGE_TOLERANCE
+            && to_other.dot(self.axes[0]).abs() <= self.half_size.x
+            && to_other.dot(self.axes[1]).abs() <= self.half_size.y
+    }
+
     /// The four corners of the face.
     pub fn corners(&self) -> [Vec3; 4] {
         let u = self.axes[0] * self.half_size.x;
@@ -580,6 +589,13 @@ pub fn is_on_cell_edge(face: &OpenFace, side: f32) -> bool {
         || (face.normal.x > 0.99 && on(face.center.x, side))
         || (face.normal.z < -0.99 && on(face.center.z, 0.0))
         || (face.normal.z > 0.99 && on(face.center.z, side))
+}
+
+/// Whether `face` is inside the cell (the square `side` wide from the
+/// origin), away from its edge.
+pub fn is_inside_cell(face: &OpenFace, side: f32) -> bool {
+    let inner = CELL_EDGE_TOLERANCE..side - CELL_EDGE_TOLERANCE;
+    inner.contains(&face.center.x) && inner.contains(&face.center.z)
 }
 
 /// How far (world units, beyond the model's own size) a model being placed

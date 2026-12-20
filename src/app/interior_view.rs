@@ -16,6 +16,7 @@
 use eframe::{egui, egui_wgpu};
 use glam::Vec3;
 
+use super::view_options::ViewOptions;
 use super::viewport_tools::{
     aspect_ratio, handle_camera_input, paint_scene, size_in_pixels, EditorResources, ViewportProjection,
 };
@@ -33,7 +34,7 @@ use crate::camera::OrbitCamera;
 use crate::exterior::ClimateTextures;
 use crate::people::{person_details, Gender, PersonDetails, PersonName, PersonPlace};
 use crate::picking::{pick_object, PickOptions};
-use crate::render::{EntranceBox, EntranceKind, FrameRequest, ViewSettings, ViewportTarget};
+use crate::render::{EntranceBox, EntranceKind, FrameRequest, ViewportTarget};
 use crate::scene::{Scene, SceneObject, SceneObjectKind, MARKER_TEXTURE_ARCHIVE};
 use crate::unity_install::UnityText;
 
@@ -114,10 +115,9 @@ pub struct InteriorView {
     arrivals: Vec<usize>,
     /// How many doors lead into the building from outside.
     entrance_count: usize,
-    /// Whether the exits are boxed.
-    show_exits: bool,
     camera: OrbitCamera,
-    view_settings: ViewSettings,
+    /// How it is drawn: the program's options, as they were when it was last drawn.
+    view_options: ViewOptions,
     target: ViewportTarget,
     /// The selected object, or else the selected exit, and those under the pointer.
     selected: Option<usize>,
@@ -218,13 +218,8 @@ impl InteriorView {
             exits,
             arrivals,
             entrance_count: entrances.len(),
-            show_exits: true,
             camera: OrbitCamera::default(),
-            view_settings: ViewSettings {
-                show_grid: false,
-                show_room_outline: false,
-                ..ViewSettings::default()
-            },
+            view_options: ViewOptions::default(),
             target: ViewportTarget::default(),
             selected: None,
             selected_exit: None,
@@ -292,15 +287,15 @@ impl InteriorView {
     }
 
     /// Adds the View menu entries.
-    pub fn view_menu(&mut self, ui: &mut egui::Ui, library: &mut Arena2Library) {
+    pub fn view_menu(&mut self, ui: &mut egui::Ui, library: &mut Arena2Library, options: &mut ViewOptions) {
         if ui.add(egui::Button::new("Frame interior").shortcut_text("Home")).clicked() {
             self.frame(library);
             ui.close_menu();
         }
         ui.separator();
-        ui.checkbox(&mut self.show_exits, "Exits")
+        ui.checkbox(&mut options.show_exits, "Exits")
             .on_hover_text("Orange boxes round the exits: the ways back outdoors");
-        super::room_editor::view_settings_menu(ui, &mut self.view_settings);
+        super::room_editor::view_settings_menu(ui, &mut options.insides);
     }
 
     /// Handles the view's keyboard shortcuts: Home frames the inside, Escape clears the selection.
@@ -319,6 +314,7 @@ impl InteriorView {
 
     /// Draws the 3D view; clicking an object selects it.
     pub fn show_viewport(&mut self, ui: &mut egui::Ui, resources: &mut EditorResources<'_>) {
+        self.view_options = *resources.view_options;
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         if handle_camera_input(&mut self.camera, ui, &response) {
@@ -339,7 +335,7 @@ impl InteriorView {
             self.selected = self.hovered;
             self.selected_exit = self.hovered_exit;
         }
-        let exit_boxes: Vec<EntranceBox> = match self.show_exits {
+        let exit_boxes: Vec<EntranceBox> = match self.view_options.show_exits {
             true => self
                 .exits
                 .iter()
@@ -367,7 +363,7 @@ impl InteriorView {
             context_scene: None,
             water_planes: &[],
             room_outlines: &[],
-            settings: &self.view_settings,
+            settings: &self.view_options.insides,
             grid_height: 0.0,
             snap_grid_spacing: None,
             size_in_pixels: size_in_pixels(ui, rect),
@@ -376,7 +372,7 @@ impl InteriorView {
             climate_textures: Some(ClimateTextures::new(self.climate, Season::Summer)),
             warned_objects: &[],
             entrance_boxes: &exit_boxes,
-            lighting: match self.view_settings.game_lighting {
+            lighting: match self.view_options.insides.game_lighting {
                 true => crate::lighting::GameLighting::Interior,
                 false => crate::lighting::GameLighting::Off,
             },
@@ -409,7 +405,7 @@ impl InteriorView {
         library: &mut Arena2Library,
     ) -> (Option<usize>, Option<usize>) {
         let ray = self.camera.ray_through(projection.screen_to_ndc(pointer), aspect_ratio(projection.rect));
-        let settings = &self.view_settings;
+        let settings = &self.view_options.insides;
         let options = PickOptions {
             ignore_back_faces: settings.cull_back_faces,
             include_models: settings.show_models,
@@ -422,7 +418,7 @@ impl InteriorView {
             .exits
             .iter()
             .enumerate()
-            .filter(|_| self.show_exits)
+            .filter(|_| self.view_options.show_exits)
             .filter_map(|(index, exit)| exit.hit_distance(&ray).map(|distance| (index, distance)))
             .min_by(|a, b| a.1.total_cmp(&b.1));
         match (object, exit) {
@@ -441,6 +437,7 @@ impl InteriorView {
         ui: &mut egui::Ui,
         locations: &[LocationDefinition],
         references: &GameReferences,
+        options: &mut ViewOptions,
     ) -> Option<InteriorOpen> {
         let mut action = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -483,9 +480,9 @@ impl InteriorView {
                 self.selected_exit_rows(ui, index);
                 ui.separator();
             }
-            self.building_rows(ui, references, &mut action);
+            self.building_rows(ui, references, options, &mut action);
             ui.add_space(6.0);
-            self.contents(ui, references);
+            self.contents(ui, references, options);
             ui.add_space(6.0);
             self.uses_list(ui, locations, &mut action);
         });
@@ -497,6 +494,7 @@ impl InteriorView {
         &mut self,
         ui: &mut egui::Ui,
         references: &GameReferences,
+        options: &mut ViewOptions,
         action: &mut Option<InteriorOpen>,
     ) {
         egui::Grid::new("interior_properties").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -606,13 +604,13 @@ impl InteriorView {
                 "Draws the inside with its lamps as Daggerfall Unity lights them: dim but for each lamp's \
                  light, its reach, brightness and colour set by its image (also View > Game lighting)",
             );
-            ui.checkbox(&mut self.view_settings.game_lighting, "As in the game");
+            ui.checkbox(&mut options.insides.game_lighting, "As in the game");
             ui.end_row();
         });
     }
 
     /// What the building holds, with its people and markers listed to select.
-    fn contents(&mut self, ui: &mut egui::Ui, references: &GameReferences) {
+    fn contents(&mut self, ui: &mut egui::Ui, references: &GameReferences, options: &mut ViewOptions) {
         let summary = self.summary;
         let exit_count = self.exits.len();
         egui::Grid::new("interior_contents").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
@@ -653,7 +651,7 @@ impl InteriorView {
             row("Spawn points", "Points the game can place enemies at inside", summary.spawn_points);
         });
 
-        self.exits_list(ui);
+        self.exits_list(ui, options);
         self.furniture_list(ui);
         let people: Vec<usize> = self.people.iter().map(|(index, _)| *index).collect();
         egui::CollapsingHeader::new(format!("People ({})", people.len())).id_salt("interior_people").show(
@@ -702,12 +700,12 @@ impl InteriorView {
     }
 
     /// The exits, listed to select, with whether to box them.
-    fn exits_list(&mut self, ui: &mut egui::Ui) {
+    fn exits_list(&mut self, ui: &mut egui::Ui, options: &mut ViewOptions) {
         egui::CollapsingHeader::new(format!("Exits ({})", self.exits.len()))
             .id_salt("interior_exits")
             .default_open(true)
             .show(ui, |ui| {
-                ui.checkbox(&mut self.show_exits, "Show exit boxes")
+                ui.checkbox(&mut options.show_exits, "Show exit boxes")
                     .on_hover_text("Orange boxes round the exits in the view (also View > Exits)");
                 if self.exits.is_empty() {
                     ui.label(egui::RichText::new("None: the building cannot be left").weak());

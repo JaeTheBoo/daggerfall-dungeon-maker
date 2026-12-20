@@ -1179,6 +1179,66 @@ fn finds_openings_that_lead_to_empty_space() {
     assert_eq!(found.len(), 2);
 }
 
+/// Daggerfall's cells join by the same doorways, and its dungeons leave none
+/// the player can reach open onto nothing.
+#[test]
+fn cells_join_by_the_standard_doorways() {
+    use std::collections::HashMap;
+
+    use daggerfall_dungeon_maker::doorways::{
+        connected_doorways, doorways_to_nowhere, CellDoorways, DoorwaySet, PlacedDoorways, Side,
+    };
+    use daggerfall_dungeon_maker::project::CellCategory;
+    use daggerfall_dungeon_maker::scene::Scene;
+    let Some(mut library) = open_library() else { return };
+
+    let mut cells: HashMap<String, CellDoorways> = HashMap::new();
+    for name in library.rdb_block_names() {
+        let mut scene = Scene::from_rdb_block(&library.rdb_block(&name).unwrap());
+        scene.remove_exit_doors();
+        let category = CellCategory::of_block(&name).unwrap();
+        let doorways = CellDoorways::find(category, true, &scene.objects, &mut library);
+        match category {
+            CellCategory::Interior | CellCategory::Water | CellCategory::Border => {
+                assert_eq!(doorways.open, DoorwaySet::ALL, "{name}");
+            }
+            CellCategory::Variant => assert!(doorways.open.is_empty(), "{name}"),
+            CellCategory::Special => {}
+        }
+        if category == CellCategory::Border {
+            // What is taken for granted of Daggerfall's border cells is what walking through them finds.
+            let groups = connected_doorways(&scene.objects, doorways.open, &mut library);
+            let as_found = CellDoorways::find(category, false, &scene.objects, &mut library);
+            assert!(doorways.is_sealed() && as_found.is_sealed(), "{name}: {groups:?}");
+            assert_eq!(groups.len(), 6, "{name}: {groups:?}");
+            for group in &groups {
+                let sides: Vec<Side> = group.iter().map(|doorway| doorway.side).collect();
+                let pair = sides == [Side::North; 2] || sides == [Side::West; 2];
+                assert!(pair || sides.len() == 1, "{name}: {groups:?}");
+            }
+        }
+        cells.insert(name, doorways);
+    }
+
+    // Only Lysandus' Tomb, a hand-made dungeon of the main story, leaves a side open.
+    let mut open = Vec::new();
+    for dungeon in library.dungeons().iter() {
+        let placed: Vec<PlacedDoorways> = dungeon
+            .blocks
+            .iter()
+            .map(|block| PlacedDoorways {
+                spot: (block.grid_x, block.grid_z),
+                doorways: cells[&block.block_name].clone(),
+            })
+            .collect();
+        for (cell, doorway) in doorways_to_nowhere(&placed) {
+            open.push((dungeon.name.clone(), dungeon.blocks[cell].block_name.clone(), doorway.side));
+        }
+    }
+    let tomb = ("Lysandus' Tomb".to_string(), "S0000140.RDB".to_string(), Side::North);
+    assert_eq!(open, [tomb.clone(), tomb]);
+}
+
 #[test]
 fn reads_daggerfalls_dungeon_songs() {
     use daggerfall_dungeon_maker::arena2::parse_hmi;

@@ -12,6 +12,7 @@ implemented and prooved upon and has the following capabilities so far.
 6. Add new dungeons in Daggerfall
 7. Export as a dfmod (requires Unity to be installed) or loose files to be used in DFU.
 8. Use the ingame music system or provide your own MP3 or OGG to play when entering the dungeon (only as a dfmod)
+9. Make random dungeons out of Daggerfall's cells and your own
 
 What I plan to add to this in the near future
 
@@ -108,6 +109,12 @@ inside of a building of an outdoor cell, counting the cell's buildings from 1
   folders. Opening something of the other kind switches to its section. Click a
   dungeon or settlement, or double-click a cell, to open it; the search box
   filters the list shown. The section and switch are remembered between runs.
+* What you choose in the **View** menu is remembered too: it stays as you set it
+  for everything you open next, in every open window, and the next time the
+  program runs. Dungeons and dungeon cells share one set of choices (the grid,
+  markers, lights, game lighting and so on), settlements and outdoor cells
+  another, and the insides of buildings a third, so a grid switched on in a
+  dungeon does not appear in towns.
 * The **+** beside the search box creates an empty dungeon (in Dungeons), an
   empty cell (in Cells), a settlement of one empty square (in Settlements) or
   an outdoor cell of plain ground (in Settlements > Cells)
@@ -116,6 +123,9 @@ inside of a building of an outdoor cell, counting the cell's buildings from 1
   the name is taken by anything in the project or by one of Daggerfall's own
   dungeons or cells of that kind (hover it to see why). A new dungeon has no
   cells or location yet; a new cell has no objects.
+* **Random…** beside **Dungeons** and **Cells** (shown with the dungeons), or
+  **File > New random dungeon…**, makes a dungeon of random cells that fit
+  together (see [Random dungeons](#random-dungeons) below).
 * **File > Open cell…** (Ctrl+O) lists all 187 RDB blocks, filterable by type:
   `N` interior, `W` interior with water, `M` interior variant, `S` special
   (quest) and `B` border caps.
@@ -426,6 +436,25 @@ inside of a building of an outdoor cell, counting the cell's buildings from 1
   prefabs are saved in the project with the cell; the game sees their objects
   as any others. Copies, pasted copies and the cells of a merge each keep
   their prefabs apart.
+* **Combine Objects**, in the right-click menu of a placed prefab or of several
+  selected objects, makes their models one new model. It is added to the
+  **Custom Models** tab of the asset palette, called as typed in the menu (a
+  prefab's model is called after it unless you change that), and takes the
+  place of the models in the cell, looking as they did; Ctrl+Z brings the
+  separate objects back, and the new model stays in the palette.
+  * Flats, markers and lights are not models, so they stay separate objects.
+    So do doors, the dungeon's exit door, and models with an action or that
+    another object's action triggers, which would stop working. What stays of
+    a prefab is still a prefab, with the new model in it.
+  * The new model keeps the textures its models are drawn with at that moment:
+    unlike Daggerfall's models, it does not take the textures of each dungeon
+    its cell is used in. With a dungeon selected under **Used in**, those are
+    that dungeon's.
+  * Inside a building of your own outdoor cell it works the same way, with a
+    few more things kept separate (see
+    [Your own buildings and their insides](#your-own-buildings-and-their-insides)).
+  * Like any custom model, only a `.dfmod` export takes it into the game.
+  * In one of Daggerfall's own cells the model is only added to the palette.
 * **Copy and paste**: Ctrl+C (or **Edit > Copy**) copies the selected objects,
   one or many, and Ctrl+V (**Edit > Paste**) pastes them, selected, as one undo
   step. Pasted into the same cell they land 1 m along from the originals; into
@@ -891,6 +920,26 @@ person's gender and faction. The asset palette along the bottom places models
 inside doors Daggerfall's insides use), flats, markers and people. Changes are
 steps of the cell's own **Ctrl+Z** and **Ctrl+Y**, in either window.
 
+The outliner on the left lists everything in the inside: the object lists you
+made first, then rooms and walls, props, inside doors, flats, markers and
+people. Click a row to select it, Ctrl+click to add or take away, Shift+click
+for every row in between. Right-clicking something, there or in the view, opens
+the same menu a dungeon cell's objects have: **Rename**, **Duplicate**,
+**Delete**, **Select All Within**, **Create Object List**, **Create Prefab**,
+**Break Prefab** and **Combine Objects**. They work as they do in a dungeon
+cell, with these differences:
+
+* Nothing inside a building has an action, so the action entries are left out.
+* Prefabs are shared with dungeon cells. A prefab placed inside stays together
+  in its green box until you break it up, and its people keep their gender and
+  faction; lights are left out, as insides have none of their own (place a lamp).
+* **Combine Objects** keeps separate what the game would no longer recognise:
+  rooms with an exit, inside doors, shelves, containers and ladders, as well as
+  flats, markers and people. The new model keeps the textures of the climate
+  the cell is shown in, and no longer changes with the climate.
+* Names, prefabs and object lists are saved in the project with the inside, and
+  stay out of what is exported: the game has no place for them.
+
 Pieces snap together as in the dungeon editor, when placed and when one is
 dragged: a room, wall or stairs onto the open edge of a piece next to it, an
 inside door into a doorway (learned from Daggerfall's insides when the game
@@ -904,9 +953,10 @@ move without snapping.
 An inside can reach past its building's outside walls: the game lays it out on
 its own, out of sight of the outdoors, and many of Daggerfall's own insides are
 bigger than their buildings.
-**Start from one of Daggerfall's insides** copies the inside of any of
-Daggerfall's buildings in place of this one. It fits that building's outside
-model, so use the same model, or move the inside to fit.
+**Start from another inside** copies the inside of another building in place of
+this one: any of Daggerfall's, or one you made or changed in an outdoor cell of
+your project. It fits that building's outside model, so use the same model, or
+move the inside to fit.
 
 The window draws the ways in and out as Daggerfall Unity uses them. The inside
 is laid out in the space of the outside model the player walks in by, so each
@@ -967,9 +1017,120 @@ uses by id; its other cells are read from the game data when it is opened. A
 dungeon's location (map position, location type, discovered and entrance) is
 saved with it.
 
+To pass on only part of a project, with the custom models it uses, export it:
+see [Exporting and importing project files](#exporting-and-importing-project-files).
+
+### How dungeon cells join
+
+Daggerfall can put its dungeon cells side by side in any order because they all
+have the same eight doorways on their edge, two on each side:
+
+| Doorway | Along the side | Height of its floor |
+| --- | --- | --- |
+| Upper | 16.0 m (640 units) | 32.0 m (1280 units) |
+| Lower | 35.2 m (1408 units) | 12.8 m (512 units) |
+
+Along the north and south sides that is measured from the west corner, along
+the east and west sides from the south corner, so a doorway always meets the
+one of the cell beside it. Each is 1.2 m wide and 2.2 m high.
+
+* Every interior (`N`), water (`W`) and border (`B`) cell has all eight.
+* No side of a border cell leads to another of its sides, so one on every side
+  that is left free closes a dungeon. Daggerfall closes its own this way; only
+  Lysandus' Tomb leaves a side open.
+* Special cells (`S`) are hand-made, often for one dungeon; 13 of the 40 have all
+  eight. Cells of the interior variant (`M`) have none and stand alone, as in
+  cemeteries.
+
+**View > Expected Doorways** in the cell editor shows where a cell of its
+category should have them, with a box the size of the doorway on the cell's
+edge: **green** where the cell has the doorway, **blue** and labelled
+**Expected doorway** where it does not yet (nothing is open there, or something
+stands in it). Until you change it, it is on for your own cells and off for
+Daggerfall's; after that your choice holds for both. It is greyed out for `M`
+cells, which need none. It follows the category chosen in the cell's
+properties.
+
+### Random dungeons
+
+**Random…** in the project panel, or **File > New random dungeon…**, opens a
+window that lays out a dungeon by those rules, as Daggerfall's own are: interior
+cells in a random shape, each used once, with a border cell on every side left
+free. The player starts in one of the interior cells. The window has:
+
+* its **name**, and its **type**, which decides its enemies and treasure
+  (**Random** picks any but a cemetery, which Daggerfall builds from other cells);
+* how many **interior cells** it has, 1 to 16 (Daggerfall's random dungeons have
+  two to four, those of the main story up to nine); the border cells come on top;
+* **With water**: uses cells with water for one interior cell in three, as
+  Daggerfall does;
+* **My own cells first**: uses each of the project's interior, water and border
+  cells that fits, then Daggerfall's. A cell fits with all eight doorways, and a
+  border cell only if none of its sides leads to another; pointing at the box
+  says which do not fit and why. They are used as they are, not copied, so
+  changing one later changes every dungeon it is in. The dungeon starts in a cell with an exit door
+  and a start marker, so if none of yours has both, one of Daggerfall's is used;
+* a map of the dungeon, north up: point at a cell for its name.
+
+**Shuffle** lays out another one. **Create dungeon** adds the dungeon on the map
+to the project and opens it. From there it is an ordinary dungeon: cells can be
+moved, added, deleted and changed. It has no place in the world until you choose
+one under **Location**.
+
+### Exporting and importing project files
+
+**File > Export Project Files…** puts the parts of your project you choose in
+one compressed `.ddm` file, to use in another project or give to someone. Its
+window lists, each with a tick box:
+
+* **Dungeons** and **settlements**, with their place on the world map;
+* **Dungeon cells** and **outdoor cells** of your own;
+* **Interiors**: each building in your outdoor cells with an inside you made or
+  changed;
+* **Custom models**, imported or combined, with their textures.
+
+What is open when you choose it starts ticked. What the ticked items need goes
+along and is marked *(needed)*: the cells a dungeon or settlement is built with,
+and the custom models cells use. If they show images that came with a Daggerfall
+Unity mod, a box under the lists includes those too; without them, they show
+only for someone who imported that mod. A dungeon's own music file and sky image
+stay out, and so do the folders your models came from.
+
+**Import > Import Project Files…** lists what such a file holds, all of it
+ticked, and brings what you leave ticked into your project, in a folder named
+after the file:
+
+* Nothing you have is replaced or changed. A custom model just like one you
+  have is not added again.
+* A dungeon or settlement whose spot on the world map is taken by another of
+  your project comes in without one; choose it under **Location**.
+* An interior comes in as an outdoor cell with that building alone. To use it in
+  a building of yours, open that building's inside and choose it under
+  **Start from another inside**.
+* What needs a look afterwards is listed at the end, such as an entrance your
+  Daggerfall does not have.
+
+An exported file has the same extension as a saved project but is not one:
+**Open project…** opens the import window for it instead, and exporting does not
+write over a saved project.
+
+Files from others are checked before anything in them is used, and one that
+fails a check is refused whole:
+
+* It must be a complete, undamaged gzip file with nothing after its end, of at
+  most 256 MB. Unpacking stops at 1 GB, or at 200 times the file's size once
+  past 16 MB, so a small file cannot fill the memory.
+* Every number in it (ids, places, sizes, counts) must be in the range the
+  editor and the game can handle, block names must be in Daggerfall's own form,
+  and a dungeon or settlement must come with the cells of its own it uses.
+* Images must be PNG, at most 8192 pixels a side, and are saved again rather
+  than copied. Names lose control and invisible characters.
+* It cannot hold programs or scripts, and nothing in it can name a file to open
+  or write on your computer.
+
 ### Importing Daggerfall Unity mods
 
-**File > Import Daggerfall Unity mod…** brings what a Daggerfall Unity mod
+**Import > Import Daggerfall Unity mod…** brings what a Daggerfall Unity mod
 (a `.dfmod` file) holds into your project, to look at, change and build on.
 The window opens in Daggerfall Unity's own mods folder when its folder is
 known. The mod itself is not changed. A window lists what the mod has that a
@@ -1012,6 +1173,10 @@ project can use, each with a tick box:
   from it first and then this mod. Any found in no mod are named too: they
   will be missing. In the game they show only while that other mod is
   installed too.
+
+The lists scroll, and the window can be made any size by dragging its edges or
+corners. A search lists only what it finds, and **Tick all** and **Tick none**
+then change only that.
 
 Locations, cells and replaced buildings are ticked to start with, models and
 images are not; what the ticked items need of the mod
@@ -1223,7 +1388,7 @@ The **asset palette** along the bottom lists everything that can be placed:
 | All Flats | Every image of Daggerfall's flat archives, including the ones no cell uses (more people, furniture, plants, statues, crops, trees); search by archive name, such as "Plants" |
 | Markers | Editor markers: start/enter points, enemy spawns, quest and treasure markers |
 | Lights | A point light |
-| Custom Models | The models you imported with **Import > Import Model…** (see below) |
+| Custom Models | The models you imported with **Import > Import Model…** (see below), and those made with **Combine Objects** (see above) |
 
 **Import > Import Model…** imports a 3D model of your own, as Blender and most
 3D programs export it:
@@ -1319,9 +1484,17 @@ An opening of a hall or room piece that joins nothing and leads out into
 empty space gets a **yellow pane** over it, in the cell editor and in the
 dungeon view, and the dungeon's properties warn **Not all rooms are closed**,
 naming the cells. It is only a warning: saving and exporting work as before.
-An opening counts as closed when another piece's opening is joined to it, or
-when most looks out through it (from its middle and four points around it) meet
-a wall of the piece's own just inside it or any other model within 60 m. A door
+
+In a dungeon, each of the standard doorways on a cell's edge (see
+[How dungeon cells join](#how-dungeon-cells-join)) is checked too. It gets a pane
+if the player can reach it and no cell is beyond it, or one without a doorway
+there. To close it, put another cell on that side, or a border cell to end the
+dungeon there. The outer doorways of a border cell count only if the cell leads
+to them from inside the dungeon, which Daggerfall's never do.
+
+An opening of a piece counts as closed when another piece's opening is joined
+to it, or when most looks out through it (from its middle and four points
+around it) meet a wall of the piece's own just inside it or any other model within 60 m. A door
 standing in an opening does not close it, since at the dungeon's edge it would
 open onto nothing. Only pieces at least 3 m tall and wide are checked, and only
 openings a person could walk through. Some pieces have openings that look open by
@@ -1329,7 +1502,9 @@ this test but that Daggerfall's own dungeons leave so too (the space under a
 ramp, the sides of cave chunks); these are learned from every Daggerfall dungeon
 the first time the game data is loaded (it takes about half a minute in the
 background, during which the properties say "Checking that every room is
-closed…") and saved with the settings, and are not warned about. A cell edited
+closed…") and saved with the settings, and are not warned about. Nor are
+openings inside Daggerfall's own cells while they are unchanged, such as a
+corridor that a lever turns into place. A cell edited
 on its own does not warn about openings on its edges, where it meets its
 neighbours; opened from a dungeon, the cells around it are taken into account.
 
@@ -1372,6 +1547,7 @@ implemented yet.
 | `src/app/interior_view.rs` | The read-only view of a building's inside, and its properties |
 | `src/scene.rs` | Editable object list built from an RDB block |
 | `src/project.rs` | Project files (`.ddm`): the user's cells, dungeons, settlements, outdoor cells and folders (`project/outdoor_file.rs` keeps an outdoor cell a line per record) |
+| `src/project_files/` | Exported project files: choosing and writing parts of a project, unpacking a file within limits (`stream.rs`), checking what it holds (`check.rs`), and bringing it into a project |
 | `src/settlement.rs` | What the game makes of a project settlement: its location, the dungeon under it, its list of buildings |
 | `src/land.rs` | The shaped land under a project settlement or outdoor cell: its heights, the map pixel (or cell) they cover, a town's cells' land together, and the brushes that shape it |
 | `src/encounters.rs` | Dungeon types and the enemies random enemy markers can become |
@@ -1383,8 +1559,11 @@ implemented yet.
 | `src/catalog.rs` | Placeable assets, gathered from the game data at run time |
 | `src/prefabs.rs` | The user's prefabs: saving them, and placing their objects |
 | `src/custom_models.rs` | Importing the user's own OBJ and glTF models, and keeping them |
+| `src/combine.rs` | Combining models placed in a cell, or inside a building, into one custom model |
 | `src/blender.rs` | Finding Blender, and having it convert `.blend` files to glTF for import |
 | `src/connectors.rs` | Open faces and doorways of models, for snapping pieces together |
+| `src/doorways.rs` | The standard doorways dungeon cells join by: which a cell has, which lead to each other in a border cell, and those that lead nowhere |
+| `src/random_dungeon.rs` | Laying out random dungeons: which cells can be used, and where they go |
 | `src/dungeon_textures.rs` | The wall and floor textures Daggerfall Unity gives each dungeon |
 | `src/doors.rs` | The doors Daggerfall Unity switches off because they overlap another door |
 | `src/camera.rs`, `src/picking.rs` | Orbit camera and ray picking |
@@ -1393,13 +1572,18 @@ implemented yet.
 | `src/app/project_panel.rs` | The project panel: dungeons or cells, Daggerfall's and the project's; settlements and outdoor cells |
 | `src/app/exterior_view.rs` | The view of a settlement or outdoor cell, and its properties: Daggerfall's read-only, the project's settlements editable |
 | `src/app/exterior_view/cell_editor.rs` | Editing a project outdoor cell in that view: selecting, moving, turning and placing, painting ground and trees, shaping its land, undo |
+| `src/app/exterior_view/cell_editor/inside_editor.rs` | The window editing the inside of one of its buildings; its outliner and right-click menu are in `inside_editor/objects.rs` |
 | `src/outdoor_cell.rs` | Changing a project outdoor cell as the game stores it: parts moved, turned, added and removed, its town map drawn again |
 | `src/dfmod/` | Reading Daggerfall Unity mods (`.dfmod`): Unity asset bundles and their objects, textures, meshes and prefabs, world data JSON, and bringing them into a project, with the models they use from other mods imported before (`borrowed.rs`) |
 | `src/imported_images.rs` | Images imported from mods for texture archives Daggerfall does not have |
 | `src/app/mod_import_window.rs` | The window choosing what of a mod to bring in |
+| `src/app/project_files_window.rs` | The windows choosing what of the project to export, and what of an exported file to bring in |
+| `src/app/tick_list.rs` | The scrolling lists with tick boxes those windows are made of |
 | `src/exterior.rs` | Outdoor cells as scenes: their objects, and their ground in a climate's tiles |
+| `src/app/view_options.rs` | How the views draw (the View menus' choices), shared by every view and saved between runs |
 | `src/app/room_editor/` | The cell editor: outliner, properties, asset palette, viewport, undo history |
 | `src/app/dungeon_view.rs` | Whole-dungeon view with cell highlighting, and the dungeon's properties |
+| `src/app/random_dungeon_window.rs` | The Random dungeon window: its options and the map of the dungeon |
 | `src/app/world_map.rs` | The world map window for choosing a dungeon's or settlement's spot |
 | `src/app/entrance_picker.rs` | The entrance window: every dungeon entrance, with a 3D preview |
 | `src/app/export_window.rs` | The Export to Daggerfall Unity window |

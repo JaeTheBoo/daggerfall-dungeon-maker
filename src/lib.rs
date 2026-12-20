@@ -25,6 +25,8 @@
 //!   names); [`unity_install`] reads the word lists the names are made from, in
 //!   Daggerfall Unity's own folder.
 //! * [`connectors`] finds the open faces where dungeon pieces join, for snapping.
+//! * [`doorways`] knows the standard doorways dungeon cells join by, and finds those that
+//!   lead nowhere; [`random_dungeon`] lays out random dungeons by them.
 //! * [`loot`] tells what a dungeon's treasure holds; [`lighting`] where the game's lights
 //!   are, for drawing a place with them.
 //! * [`dungeon_textures`] picks the wall and floor textures Daggerfall Unity gives a dungeon.
@@ -40,11 +42,13 @@ pub mod building_inside;
 pub mod buildings;
 pub mod camera;
 pub mod catalog;
+pub mod combine;
 pub mod connectors;
 pub mod custom_models;
 pub mod custom_names;
 pub mod dfmod;
 pub mod doors;
+pub mod doorways;
 pub mod dungeon_textures;
 pub mod encounters;
 pub mod export;
@@ -61,6 +65,8 @@ pub mod picking;
 pub mod playtest;
 pub mod prefabs;
 pub mod project;
+pub mod project_files;
+pub mod random_dungeon;
 pub mod render;
 pub mod scene;
 pub mod settlement;

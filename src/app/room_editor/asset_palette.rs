@@ -256,7 +256,10 @@ impl PaletteTab {
                 "Editor markers: start and enter points, enemy spawns, quest and treasure markers"
             }
             Self::Lights => "Point lights",
-            Self::CustomModels => "Your own models, imported with Import > Import Model…",
+            Self::CustomModels => {
+                "Your own models: imported with Import > Import Model…, or made from objects of a cell \
+                 (select several or a prefab, right-click them and choose Combine Objects)"
+            }
         }
     }
 }
@@ -292,8 +295,6 @@ impl PaletteEntry {
 
 /// State of the asset palette panel.
 pub struct AssetPalette {
-    /// Whether the panel is shown.
-    pub is_open: bool,
     /// Asset currently armed for placement.
     pub armed: Option<ArmedAsset>,
     tab: PaletteTab,
@@ -318,7 +319,6 @@ pub enum CustomModelRequest {
 impl Default for AssetPalette {
     fn default() -> Self {
         Self {
-            is_open: true,
             armed: None,
             tab: PaletteTab::DungeonModels,
             search_text: String::new(),
@@ -386,10 +386,6 @@ impl AssetPalette {
         editor_id: egui::Id,
         resources: &mut EditorResources<'_>,
     ) {
-        if !self.is_open {
-            return;
-        }
-
         egui::TopBottomPanel::bottom(editor_id.with("asset_palette"))
             .resizable(true)
             .default_height(240.0)

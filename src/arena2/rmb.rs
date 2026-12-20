@@ -263,6 +263,10 @@ pub struct RmbObjects {
     pub people: Vec<RmbFlatRecord>,
     /// Doors that open and close (insides only).
     pub doors: Vec<RmbDoorRecord>,
+    /// What the editor keeps of these for the user: the names, prefabs and
+    /// object lists of an inside's parts, in the order of its parts. The game
+    /// data has none, and none of it is exported.
+    pub notes: Vec<crate::building_inside::PartNote>,
 }
 
 /// A model record.

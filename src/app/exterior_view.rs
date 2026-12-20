@@ -40,9 +40,11 @@ use super::interior_view::{
     InteriorKey, ObjectPlace,
 };
 mod cell_editor;
+pub use cell_editor::OwnInside;
 
 use super::project_panel::{DragPayload, OpenedItem};
 use super::room_browser::show_room_name_field;
+use super::view_options::ViewOptions;
 use super::viewport_tools::{
     aspect_ratio, handle_camera_input, paint_scene, size_in_pixels, EditorResources, ViewportProjection,
 };
@@ -64,7 +66,7 @@ use crate::land::{Brush, LandArea, LandGrid, LandShape, LandTool, CELL_TILES};
 use crate::people::{building_key, outdoor_gender, person_details, PersonDetails, PersonPlace};
 use crate::picking::{intersect_horizontal_plane, pick_object, PickOptions};
 use crate::project::{DungeonReference, ItemId, ProjectSettlement, SettlementCell, MAX_SETTLEMENT_SIDE};
-use crate::render::{EntranceBox, EntranceKind, FrameRequest, RoomOutline, ViewSettings, ViewportTarget};
+use crate::render::{EntranceBox, EntranceKind, FrameRequest, RoomOutline, ViewportTarget};
 use crate::scene::{
     box_corners, Scene, SceneObject, SceneObjectKind, MARKER_TEXTURE_ARCHIVE, START_MARKER_RECORD,
 };
@@ -694,7 +696,8 @@ pub struct ExteriorView {
     scene: Scene,
     outlines: Vec<RoomOutline>,
     camera: OrbitCamera,
-    view_settings: ViewSettings,
+    /// How it is drawn: the program's options, as they were when it was last drawn.
+    view_options: ViewOptions,
     target: ViewportTarget,
     hovered_block: Option<usize>,
     /// Cell whose row is hovered in the properties panel, highlighted like a hovered cell.
@@ -718,10 +721,6 @@ pub struct ExteriorView {
     doors_into_inside: HashMap<usize, usize>,
     selected_object: Option<usize>,
     hovered_object: Option<usize>,
-    /// Whether the boxes round buildings' entrances are drawn (View menu).
-    show_entrances: bool,
-    /// Whether the boxes round dungeons' entrances are drawn (View menu).
-    show_dungeon_entrances: bool,
     /// Set to point the camera at the selection when the view is next drawn.
     frame_selected: bool,
     /// For a project settlement: what it is, and what editing it needs.
@@ -878,9 +877,7 @@ impl ExteriorView {
     /// settlement) looked: its camera, climate, season and view settings.
     pub fn keep_view_of(&mut self, old: &mut ExteriorView, library: &mut Arena2Library) {
         self.camera = old.camera.clone();
-        self.view_settings = old.view_settings;
-        self.show_entrances = old.show_entrances;
-        self.show_dungeon_entrances = old.show_dungeon_entrances;
+        self.view_options = old.view_options;
         if old.season != self.season {
             self.set_climate(self.climate, old.season, library);
         }
@@ -1024,7 +1021,7 @@ impl ExteriorView {
             scene: Scene::default(),
             outlines: Vec::new(),
             camera: OrbitCamera::default(),
-            view_settings: ViewSettings { show_grid: false, ..ViewSettings::default() },
+            view_options: ViewOptions::default(),
             target: ViewportTarget::default(),
             hovered_block: None,
             list_hovered_block: None,
@@ -1039,8 +1036,6 @@ impl ExteriorView {
             doors_into_inside: HashMap::new(),
             selected_object: None,
             hovered_object: None,
-            show_entrances: true,
-            show_dungeon_entrances: true,
             frame_selected: false,
             project: None,
             cell_edit: None,
@@ -1141,7 +1136,7 @@ impl ExteriorView {
             object.id = number as u32 + 1;
         }
         // Gates stand open by day and shut at night, whichever way they are stored.
-        let night = self.view_settings.game_lighting;
+        let night = self.view_options.settlements.game_lighting;
         let gate = if night { CITY_GATE_SHUT_MODEL_ID } else { CITY_GATE_OPEN_MODEL_ID };
         for object in &mut objects {
             if let SceneObjectKind::Model { model_id, .. } = &mut object.kind {
@@ -1259,7 +1254,7 @@ impl ExteriorView {
     }
 
     /// Adds the View menu entries.
-    pub fn view_menu(&mut self, ui: &mut egui::Ui, library: &mut Arena2Library) {
+    pub fn view_menu(&mut self, ui: &mut egui::Ui, library: &mut Arena2Library, options: &mut ViewOptions) {
         let label = match self.subject {
             ExteriorSubject::Settlement(_) | ExteriorSubject::Project(_) => "Frame settlement",
             ExteriorSubject::Cell(_) | ExteriorSubject::ProjectCell(_) => "Frame cell",
@@ -1269,11 +1264,11 @@ impl ExteriorView {
             ui.close_menu();
         }
         ui.separator();
-        ui.checkbox(&mut self.show_entrances, "Building entrances")
+        ui.checkbox(&mut options.show_building_entrances, "Building entrances")
             .on_hover_text("Green boxes round the entrances of the buildings that can be entered");
-        ui.checkbox(&mut self.show_dungeon_entrances, "Dungeon entrances")
+        ui.checkbox(&mut options.show_dungeon_entrances, "Dungeon entrances")
             .on_hover_text("Red boxes round the doors into the dungeon");
-        super::room_editor::view_settings_menu(ui, &mut self.view_settings);
+        super::room_editor::view_settings_menu(ui, &mut options.settlements);
     }
 
     /// Handles the view's keyboard shortcuts: Home frames the view, Escape clears the selection.
@@ -1429,8 +1424,9 @@ impl ExteriorView {
 
     /// Draws the 3D view. Returns what the user asked for (opening the cell they double-clicked).
     pub fn show(&mut self, ui: &mut egui::Ui, resources: &mut EditorResources<'_>) -> Option<ExteriorOpen> {
+        self.view_options = *resources.view_options;
         // The game's lighting shows night, when the gates are shut.
-        if self.view_settings.game_lighting != self.scene_at_night {
+        if self.view_options.settlements.game_lighting != self.scene_at_night {
             self.rebuild_scene(resources.library);
         }
         // Whatever changed one of Daggerfall's own cells (in its properties, say) is put back.
@@ -1512,7 +1508,7 @@ impl ExteriorView {
         let hovered_key = hovered_building.as_ref().map(|(key, _)| *key);
         let highlighted_objects: Vec<usize> =
             hovered_building.map(|(_, objects)| objects).unwrap_or_default();
-        let mut entrance_boxes: Vec<EntranceBox> = match self.show_entrances {
+        let mut entrance_boxes: Vec<EntranceBox> = match self.view_options.show_building_entrances {
             true => self
                 .buildings
                 .iter()
@@ -1528,7 +1524,7 @@ impl ExteriorView {
                 .collect(),
             false => Vec::new(),
         };
-        if self.show_dungeon_entrances {
+        if self.view_options.show_dungeon_entrances {
             // A dungeon door is highlighted with its model, or with the building it is part of.
             let highlighted_objects = &highlighted_objects;
             entrance_boxes.extend(self.dungeon_doors.iter().map(|door| {
@@ -1557,7 +1553,7 @@ impl ExteriorView {
             context_scene: None,
             water_planes: &[],
             room_outlines: &self.outlines,
-            settings: &self.view_settings,
+            settings: &self.view_options.settlements,
             grid_height: OUTLINE_HEIGHT,
             snap_grid_spacing: None,
             size_in_pixels: size_in_pixels(ui, rect),
@@ -1566,7 +1562,7 @@ impl ExteriorView {
             climate_textures: Some(ClimateTextures::new(self.climate, self.season)),
             warned_objects: &[],
             entrance_boxes: &entrance_boxes,
-            lighting: match self.view_settings.game_lighting {
+            lighting: match self.view_options.settlements.game_lighting {
                 true => crate::lighting::GameLighting::Night,
                 false => crate::lighting::GameLighting::Off,
             },
@@ -2030,7 +2026,7 @@ impl ExteriorView {
         library: &mut Arena2Library,
     ) -> (Option<usize>, Option<usize>) {
         let ray = self.camera.ray_through(projection.screen_to_ndc(pointer), aspect_ratio(projection.rect));
-        let settings = &self.view_settings;
+        let settings = &self.view_options.settlements;
         let options = PickOptions {
             ignore_back_faces: settings.cull_back_faces,
             include_models: settings.show_models,
@@ -3223,6 +3219,37 @@ mod tests {
             ExteriorView::project_settlement(&redone, place, Climate::DEFAULT, &namer, &mut library);
         again.keep_view_of(&mut view, &mut library);
         assert_eq!(again.project.as_ref().unwrap().land.undo.len(), steps);
+    }
+
+    #[test]
+    fn a_cell_opens_at_night_once_that_was_chosen() {
+        use crate::app::headless::{self, click, find_text};
+        let Some(mut shared) = crate::app::room_editor::tests::Shared::open("cell-options") else { return };
+        let data = shared.library.rmb_data("TVRNAL01.RMB").unwrap();
+        let mut project = crate::project::Project::default();
+        let id = project.add_outdoor_cell("Tavern", None, data);
+        let cell = project.outdoor_cell(id).unwrap().clone();
+        let mut first = ExteriorView::project_cell(&cell, &mut shared.library);
+        let mut next = ExteriorView::project_cell(&cell, &mut shared.library);
+        let context = egui::Context::default();
+        let mut resources = shared.resources();
+        let mut draw = |view: &mut ExteriorView, events: &[egui::Event]| {
+            headless::draw(&context, events, |context| {
+                egui::SidePanel::left("menu")
+                    .show(context, |ui| view.view_menu(ui, resources.library, resources.view_options));
+                egui::CentralPanel::default().show(context, |ui| view.show(ui, &mut resources));
+            })
+        };
+        let texts = draw(&mut first, &[]);
+        assert!(!first.scene_at_night && first.view_options.show_building_entrances);
+        for entry in ["Game lighting", "Building entrances"] {
+            let at = find_text(&texts, entry).unwrap();
+            draw(&mut first, &click(at, egui::PointerButton::Primary));
+        }
+        assert!(first.scene_at_night);
+        draw(&mut next, &[]);
+        assert!(next.scene_at_night && !next.view_options.show_building_entrances);
+        assert!(!next.view_options.dungeons.game_lighting, "dungeons keep their own");
     }
 
     #[test]

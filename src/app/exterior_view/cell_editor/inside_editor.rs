@@ -12,6 +12,10 @@
 //!   the properties. The asset palette along the bottom (the **Interior
 //!   Models** tab first) places models, flats, markers and people with a
 //!   click; Z and X raise and lower what is being placed too.
+//! * The outliner on the left lists the parts, and a right-click on one (there
+//!   or in the view) opens the menu a dungeon cell's objects have: rename,
+//!   duplicate, delete, select all within, object lists, prefabs and Combine
+//!   Objects (see [`objects`]). A placed prefab's parts stay together.
 //! * A piece being placed, or one piece being dragged, snaps as in the
 //!   dungeon editor (see [`crate::connectors`]): onto the open edge of a piece
 //!   nearby, an inside door into a doorway. A model with an exit (faces drawn
@@ -28,8 +32,10 @@
 //!   faded round the inside, to line the
 //!   two up. The properties list them, and what stops the building from being
 //!   entered or left.
-//! * **Start from one of Daggerfall's insides** puts a copy of the inside of
-//!   any of Daggerfall's buildings in place of this one.
+//! * **Start from another inside** puts a copy of the inside of any of
+//!   Daggerfall's buildings, or another of the project's, in place of this one.
+
+mod objects;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -40,7 +46,9 @@ use glam::{Mat4, Vec2, Vec3};
 use super::super::{ExteriorView, NOTE_COLOR};
 use super::describe_count;
 use crate::app::interior_view::{faction_label, InteriorKey};
-use crate::app::room_editor::asset_palette::{AssetPalette, PlaceableAsset};
+use crate::app::room_editor::asset_palette::{AssetPalette, PlaceableAsset, PREFAB_COLOR, PREFAB_MARK};
+use crate::app::room_editor::{default_object_name, draw_prefab_boxes, ObjectMenuText};
+use crate::app::view_options::ViewOptions;
 use crate::app::viewport_tools::{
     aspect_ratio, handle_camera_input, paint_scene, size_in_pixels, EditorResources, ViewportProjection,
 };
@@ -60,11 +68,11 @@ use crate::camera::OrbitCamera;
 use crate::connectors::{DoorSlots, OpenFace};
 use crate::exterior::ClimateTextures;
 use crate::picking::{intersect_horizontal_plane, pick_object, PickOptions, Ray};
-use crate::render::{EntranceBox, EntranceKind, FrameRequest, ViewSettings, ViewportTarget};
-use crate::scene::{Scene, SceneObject, SceneObjectKind, MARKER_TEXTURE_ARCHIVE};
+use crate::render::{EntranceBox, EntranceKind, FrameRequest, ViewportTarget};
+use crate::scene::{PrefabMember, Scene, SceneObject, SceneObjectKind, MARKER_TEXTURE_ARCHIVE};
 
 /// Size of the window, in points.
-const WINDOW_SIZE: [f32; 2] = [1200.0, 780.0];
+const WINDOW_SIZE: [f32; 2] = [1380.0, 800.0];
 /// How far a copy is put from what it copies, in world units (east).
 const COPY_OFFSET: Vec3 = Vec3::new(1.0, 0.0, 0.0);
 /// Snap steps offered for moving, in world units, with their labels.
@@ -77,7 +85,7 @@ const SNAP_STEPS: [(f32, &str); 5] = [
 ];
 /// The markers an inside can hold, by record of archive 199, in the order offered.
 const INSIDE_MARKERS: [u8; 7] = [8, 4, 11, 18, 19, 21, 22];
-/// Most of Daggerfall's insides listed at once under **Start from one of Daggerfall's insides**.
+/// Most of Daggerfall's insides, and of the project's, listed at once under **Start from another inside**.
 const LISTED_INSIDES: usize = 40;
 /// Colours of the labels of the ways in and out, as their boxes are drawn.
 const ENTRANCE_COLOR: egui::Color32 = egui::Color32::from_rgb(110, 230, 120);
@@ -104,6 +112,14 @@ enum InsideBox {
     Entrance(usize),
     /// An exit, by its place in [`InsideEdit::exits`].
     Exit(usize),
+}
+
+/// A building of one of the project's outdoor cells that has an inside, to copy it from.
+pub struct OwnInside {
+    pub key: InteriorKey,
+    /// Its cell's name, and its place there.
+    pub label: String,
+    pub building_type: u8,
 }
 
 /// The inside of one building of the project outdoor cell being edited, and
@@ -138,9 +154,27 @@ pub(in crate::app::exterior_view) struct InsideEdit {
     /// How many enter and rest markers it has.
     landing_markers: usize,
     camera: OrbitCamera,
-    view_settings: ViewSettings,
+    /// How it is drawn: the program's options, as they were when it was last drawn.
+    view_options: ViewOptions,
     target: ViewportTarget,
+    /// The selected parts, the main one last; placed prefabs are selected whole.
     selected: Vec<InsidePart>,
+    /// The part clicked last without Shift in the outliner, where Shift+click selects from.
+    selection_anchor: Option<InsidePart>,
+    /// The outliner's rows drawn this frame (rows under a closed heading are not).
+    outliner_shown: Vec<usize>,
+    /// A row clicked in the outliner this frame and the keys held, handled once every row is drawn.
+    outliner_click: Option<(usize, egui::Modifiers)>,
+    /// Set when the selection changed outside the outliner, which then scrolls to it.
+    scroll_to_selection: bool,
+    /// The object the view's right-click menu is open for.
+    context_object: Option<usize>,
+    /// What is typed in the open right-click menu.
+    menu_text: ObjectMenuText,
+    /// The name typed for an object list in its right-click menu.
+    folder_rename: String,
+    /// Whether the name typed in the open menu has its undo step yet.
+    rename_recorded: bool,
     /// The object under the pointer, the point of it there, and else the way in or out there.
     hovered: Option<usize>,
     hovered_point: Option<Vec3>,
@@ -152,8 +186,8 @@ pub(in crate::app::exterior_view) struct InsideEdit {
     palette: AssetPalette,
     /// How far moves snap, in world units (0 for no snapping).
     snap: f32,
-    /// Whether the building's outside is drawn faded round the inside.
-    show_outside: bool,
+    /// Whether it was empty when it was opened.
+    opened_empty: bool,
     /// The cell before the property being dragged in the properties panel changed.
     property_edit: Option<RmbData>,
     /// What is typed to find one of Daggerfall's insides to start from.
@@ -259,13 +293,17 @@ impl InsideEdit {
             placing_lift: 0.0,
             landing_markers: 0,
             camera: OrbitCamera::default(),
-            view_settings: ViewSettings {
-                show_grid: false,
-                show_room_outline: false,
-                ..ViewSettings::default()
-            },
+            view_options: ViewOptions::default(),
             target: ViewportTarget::default(),
             selected: Vec::new(),
+            selection_anchor: None,
+            outliner_shown: Vec::new(),
+            outliner_click: None,
+            scroll_to_selection: false,
+            context_object: None,
+            menu_text: ObjectMenuText::default(),
+            folder_rename: String::new(),
+            rename_recorded: false,
             hovered: None,
             hovered_point: None,
             hovered_box: None,
@@ -274,7 +312,7 @@ impl InsideEdit {
             drag: None,
             palette,
             snap: 0.0,
-            show_outside: false,
+            opened_empty: false,
             property_edit: None,
             copy_search: String::new(),
             status: String::new(),
@@ -283,9 +321,14 @@ impl InsideEdit {
         }
     }
 
-    /// The scene objects of the selected parts.
+    /// The scene objects of the selected parts, the main one last.
     fn selected_objects(&self) -> Vec<usize> {
-        (0..self.parts.len()).filter(|&object| self.selected.contains(&self.parts[object])).collect()
+        if self.selected.is_empty() {
+            return Vec::new();
+        }
+        let objects: HashMap<InsidePart, usize> =
+            self.parts.iter().enumerate().map(|(object, part)| (*part, object)).collect();
+        self.selected.iter().filter_map(|part| objects.get(part).copied()).collect()
     }
 
     /// Points the camera at the inside, or at the outside while the inside is empty.
@@ -295,6 +338,12 @@ impl InsideEdit {
             self.camera.frame_bounds(minimum, maximum);
             self.framed = true;
         }
+    }
+
+    /// Whether the building's outside is drawn faded round the inside: as
+    /// chosen, or else round one that was opened empty, to build it in.
+    fn shows_outside(&self, options: &ViewOptions) -> bool {
+        options.show_outside.unwrap_or(self.opened_empty)
     }
 
     /// The ray through `pointer`.
@@ -310,7 +359,7 @@ impl InsideEdit {
         library: &mut Arena2Library,
     ) -> (Option<usize>, Option<Vec3>, Option<InsideBox>) {
         let ray = self.ray(projection, pointer);
-        let settings = &self.view_settings;
+        let settings = &self.view_options.insides;
         let options = PickOptions {
             ignore_back_faces: settings.cull_back_faces,
             include_models: settings.show_models,
@@ -343,7 +392,7 @@ impl InsideEdit {
     ) -> Option<Vec3> {
         let ray = self.ray(projection, pointer);
         let options = PickOptions {
-            ignore_back_faces: self.view_settings.cull_back_faces,
+            ignore_back_faces: self.view_options.insides.cull_back_faces,
             include_models: true,
             include_flats: false,
             include_lights: false,
@@ -502,14 +551,15 @@ impl ExteriorView {
         if inside.building != building || inside.closed {
             inside.building = building;
             inside.selected.clear();
+            inside.selection_anchor = None;
+            inside.context_object = None;
             inside.selected_box = None;
             inside.framed = false;
             inside.status.clear();
         }
         inside.closed = false;
-        // A new building's outside shows where to build its inside.
         if !inside.framed {
-            inside.show_outside = empty;
+            inside.opened_empty = empty;
         }
         self.refresh_inside(library);
         if let Some(inside) = self.inside_mut() {
@@ -588,7 +638,9 @@ impl ExteriorView {
         inside.scene = scene;
         inside.parts = parts;
         let interior = &record.interior;
-        inside.selected.retain(|part| has_part(interior, *part));
+        let mut selected = std::mem::take(&mut inside.selected);
+        selected.retain(|part| has_part(interior, *part));
+        inside.select(selected);
         let box_count = |found: &InsideBox| match found {
             InsideBox::Entrance(index) => *index < inside.entrances.len(),
             InsideBox::Exit(index) => *index < inside.exits.len(),
@@ -749,11 +801,7 @@ impl ExteriorView {
             return;
         }
         if self.change_inside(library, |data, building| {
-            let copies = parts
-                .iter()
-                .map(|&part| data.duplicate_inside_part(building, part, COPY_OFFSET))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Some(copies))
+            data.duplicate_inside_parts(building, &parts, COPY_OFFSET).map(Some)
         }) {
             self.set_inside_status(format!("Copied {}", describe_count(parts.len())));
         }
@@ -792,29 +840,52 @@ impl ExteriorView {
         }
         let placed = self.change_inside(library, |data, building| {
             let mut placed = Vec::new();
+            let instance =
+                data.buildings.get(building).map_or(1, |record| record.interior.new_prefab_instance());
             for (object, size) in objects.iter().zip(sizes) {
-                match &object.kind {
-                    SceneObjectKind::Model { model_id, .. } => {
-                        placed.push(data.add_inside_model(
-                            building,
-                            *model_id,
-                            object.position,
-                            object.rotation_degrees.y,
-                            size,
-                        )?);
-                    }
+                let part = match &object.kind {
+                    SceneObjectKind::Model { model_id, .. } => data.add_inside_model(
+                        building,
+                        *model_id,
+                        object.position,
+                        object.rotation_degrees.y,
+                        size,
+                    )?,
                     SceneObjectKind::Flat { texture, .. } => {
                         // Flats stand on their point; the editor keeps their middle.
                         let base = object.position - Vec3::Y * (size / 2.0);
-                        placed.push(data.add_inside_flat(building, *texture, base)?);
+                        data.add_inside_flat(building, *texture, base)?
                     }
-                    SceneObjectKind::Light { .. } => {}
+                    SceneObjectKind::Light { .. } => continue,
+                };
+                placed.push(part);
+                let interior = &mut data.buildings[building].interior;
+                // A person of a prefab keeps the gender and faction they had.
+                if let (SceneObjectKind::Flat { data: kept, .. }, InsidePart::Person(_)) =
+                    (&object.kind, part)
+                {
+                    if let Some(person) = flat_record_mut(interior, part) {
+                        person.faction_id = kept.faction_or_mobile_id;
+                        person.flags |= kept.flags as u8 & FEMALE_FLAG;
+                    }
+                }
+                // Its parts stay together, called as they were in it.
+                if let Some(member) = &object.prefab {
+                    interior.change_note(part, |note| {
+                        note.prefab = Some(PrefabMember { instance, name: member.name.clone() });
+                        note.name = (object.name != default_object_name(object)).then(|| object.name.clone());
+                    });
                 }
             }
             Ok(Some(placed))
         });
         if placed {
             let what = match asset {
+                PlaceableAsset::Prefab { .. } => format!(
+                    "the prefab {} ({})",
+                    objects[0].prefab.as_ref().map_or("", |member| member.name.as_str()),
+                    describe_count(self.inside().map_or(0, |inside| inside.selected.len()))
+                ),
                 PlaceableAsset::Model { model_id } if INTERIOR_DOOR_MODELS.contains(&model_id) => {
                     "an inside door, which the game opens and closes".to_string()
                 }
@@ -828,16 +899,16 @@ impl ExteriorView {
         }
     }
 
-    /// Puts a copy of the inside of Daggerfall's building `key` in place of the one edited.
-    fn copy_daggerfall_inside(&mut self, key: &InteriorKey, library: &mut Arena2Library) {
+    /// Puts a copy of the inside of the building `key` (Daggerfall's, or one
+    /// of the project's), called `label`, in place of the one edited.
+    fn copy_inside(&mut self, key: &InteriorKey, label: &str, library: &mut Arena2Library) {
         let copied = library
             .rmb_data(&key.block)
             .ok()
             .and_then(|data| data.buildings.get(key.record).map(|building| building.interior.clone()))
-            .ok_or_else(|| format!("Could not read {}", key.label()));
+            .ok_or_else(|| format!("Could not read {label}"));
         match copied {
             Ok(copied) => {
-                let label = key.label();
                 if self.change_inside(library, |data, building| {
                     data.set_inside(building, copied)?;
                     Ok(Some(Vec::new()))
@@ -942,12 +1013,13 @@ impl ExteriorView {
 
     /// Draws the window of the inside edited, if one is open: its view, its
     /// properties and the asset palette. `interiors` are Daggerfall's
-    /// buildings with insides, to start from.
+    /// buildings with insides, and `own` the project's, to start from.
     pub fn show_inside_window(
         &mut self,
         context: &egui::Context,
         resources: &mut EditorResources<'_>,
         interiors: &[(InteriorKey, u8)],
+        own: &[OwnInside],
     ) {
         let Some(edit) = self.cell_edit.as_mut() else { return };
         let Some(inside) = edit.inside.as_mut() else { return };
@@ -974,12 +1046,15 @@ impl ExteriorView {
                 if let Some(inside) = self.inside_mut() {
                     inside.palette.show(window, egui::Id::new("building_inside_editor"), resources);
                 }
+                self.show_inside_outliner(window, resources);
                 egui::SidePanel::right("inside_editor_properties").resizable(true).default_width(330.0).show(
                     window,
                     |ui| {
                         ui.heading(&title);
                         ui.separator();
-                        self.show_inside_properties(ui, resources.library, &references, interiors);
+                        let options = &mut *resources.view_options;
+                        let insides = (interiors, own);
+                        self.show_inside_properties(ui, resources.library, &references, insides, options);
                     },
                 );
                 egui::CentralPanel::default()
@@ -1049,7 +1124,8 @@ impl ExteriorView {
             },
             (false, None, None) => {
                 "Click to select (Shift adds), drag to move (Alt: without snapping), Q and E turn, Z and X raise \
-                 and lower, Delete removes, Ctrl+D copies, Ctrl+Z undoes; place things from the asset palette"
+                 and lower, Delete removes, Ctrl+D copies, Ctrl+Z undoes, right-click for more; place things \
+                 from the asset palette"
                     .to_string()
             }
         };
@@ -1067,6 +1143,7 @@ impl ExteriorView {
         let Some(edit) = self.cell_edit.as_mut() else { return };
         let Some(inside) = edit.inside.as_deref_mut() else { return };
         inside.snapped = None;
+        inside.view_options = *resources.view_options;
         if handle_camera_input(&mut inside.camera, ui, &response) {
             inside.last_pointer_position = None;
         }
@@ -1127,9 +1204,10 @@ impl ExteriorView {
                 if let (Some(part), Some(start)) = (hovered_part, inside.hovered_point) {
                     if !inside.selected.contains(&part) {
                         match shift {
-                            true => inside.selected.push(part),
-                            false => inside.selected = vec![part],
+                            true => inside.toggle(part),
+                            false => inside.select(vec![part]),
                         }
+                        inside.scroll_to_selection = true;
                     }
                     // One part dragged snaps as it moves.
                     let single = match inside.selected.as_slice() {
@@ -1206,17 +1284,13 @@ impl ExteriorView {
             }
             if response.clicked_by(egui::PointerButton::Primary) {
                 match (hovered_part, shift) {
-                    (Some(part), true) => match inside.selected.iter().position(|selected| *selected == part)
-                    {
-                        Some(index) => {
-                            inside.selected.remove(index);
-                        }
-                        None => inside.selected.push(part),
-                    },
-                    (Some(part), false) => inside.selected = vec![part],
+                    (Some(part), true) => inside.toggle(part),
+                    (Some(part), false) => inside.select(vec![part]),
                     (None, false) => inside.selected.clear(),
                     (None, true) => {}
                 }
+                inside.scroll_to_selection = true;
+                inside.selection_anchor = hovered_part.or(inside.selection_anchor);
                 inside.selected_box = match hovered_part {
                     Some(_) => None,
                     None => inside.hovered_box,
@@ -1226,6 +1300,8 @@ impl ExteriorView {
 
         // Drawing.
         let selected_objects = inside.selected_objects();
+        // A prefab under the pointer lights up whole.
+        let hovered_prefab = inside.hovered_prefab();
         let highlighted =
             |found: InsideBox| Some(found) == inside.hovered_box || Some(found) == inside.selected_box;
         let boxes: Vec<EntranceBox> = inside
@@ -1250,15 +1326,15 @@ impl ExteriorView {
             hovered_object: inside.hovered,
             selected_objects: &selected_objects,
             hovered_objects: &[],
-            highlighted_objects: &[],
+            highlighted_objects: &hovered_prefab,
             highlighted_group: None,
             highlighted_groups: &[],
             selected_groups: &[],
             placement_preview: &ghosts,
             water_planes: &[],
-            context_scene: inside.show_outside.then_some(&inside.outside),
+            context_scene: inside.shows_outside(&inside.view_options).then_some(&inside.outside),
             room_outlines: &[],
-            settings: &inside.view_settings,
+            settings: &inside.view_options.insides,
             grid_height: 0.0,
             snap_grid_spacing: None,
             size_in_pixels: size_in_pixels(ui, rect),
@@ -1267,7 +1343,7 @@ impl ExteriorView {
             climate_textures: Some(ClimateTextures::new(climate, Season::Summer)),
             warned_objects: &[],
             entrance_boxes: &boxes,
-            lighting: match inside.view_settings.game_lighting {
+            lighting: match inside.view_options.insides.game_lighting {
                 true => crate::lighting::GameLighting::Interior,
                 false => crate::lighting::GameLighting::Off,
             },
@@ -1277,6 +1353,14 @@ impl ExteriorView {
         // The entrances' names, and a line from each by the marker nearest to
         // it to where walking in by it lands the player.
         let painter = ui.painter_at(rect);
+        draw_prefab_boxes(
+            &painter,
+            &projection,
+            &inside.scene,
+            &hovered_prefab,
+            &selected_objects,
+            resources.library,
+        );
         if let Some(snap) = inside.snapped {
             let corners: Option<Vec<egui::Pos2>> =
                 snap.face.corners().iter().map(|&corner| projection.world_to_screen(corner)).collect();
@@ -1317,12 +1401,11 @@ impl ExteriorView {
                 );
             }
         }
-        let hovered_name =
-            match (inside.hovered.and_then(|object| inside.scene.objects.get(object)), inside.hovered_box) {
-                (Some(object), _) => Some(object.name.clone()),
-                (None, Some(found)) => Some(inside.box_name(found)),
-                (None, None) => None,
-            };
+        let hovered_name = match (inside.hovered, inside.hovered_box) {
+            (Some(object), _) => inside.hover_text(object, resources),
+            (None, Some(found)) => Some(inside.box_name(found)),
+            (None, None) => None,
+        };
         if let (Some(name), Some(pointer)) = (hovered_name, response.hover_pos()) {
             painter.text(
                 pointer + egui::vec2(16.0, 16.0),
@@ -1334,6 +1417,9 @@ impl ExteriorView {
         }
 
         // Changes, once nothing of the inside is borrowed.
+        if inside.palette.armed.is_none() && inside.drag.is_none() && !moved {
+            self.handle_inside_menu(&response, &projection, resources);
+        }
         if moved {
             self.refresh_inside(resources.library);
         }
@@ -1359,7 +1445,8 @@ impl ExteriorView {
         ui: &mut egui::Ui,
         library: &mut Arena2Library,
         references: &GameReferences,
-        interiors: &[(InteriorKey, u8)],
+        insides: (&[(InteriorKey, u8)], &[OwnInside]),
+        options: &mut ViewOptions,
     ) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let Some(inside) = self.inside() else { return };
@@ -1375,10 +1462,10 @@ impl ExteriorView {
             ui.add_space(6.0);
             self.show_inside_contents(ui);
             ui.add_space(6.0);
-            self.show_inside_view_options(ui, library);
+            self.show_inside_view_options(ui, library, options);
             ui.add_space(6.0);
-            if let Some(key) = self.show_daggerfall_insides(ui, interiors) {
-                self.copy_daggerfall_inside(&key, library);
+            if let Some((key, label)) = self.show_insides_to_copy(ui, insides.0, insides.1) {
+                self.copy_inside(&key, &label, library);
             }
         });
     }
@@ -1395,15 +1482,51 @@ impl ExteriorView {
         let parts = inside.selected.clone();
         let building = inside.building;
         let data = edit.cell.data.clone();
+        let selected = inside.selected_objects();
+        let prefab = inside.scene.as_one_prefab(&selected).map(|(member, _)| member.name);
+        let named = match parts.as_slice() {
+            [part] => data
+                .buildings
+                .get(building)
+                .and_then(|record| record.interior.note(*part))
+                .and_then(|note| note.name.clone()),
+            _ => None,
+        };
         let mut clear = false;
         ui.horizontal(|ui| {
-            ui.strong(match parts.as_slice() {
-                [part] => part_label(&data, building, *part),
-                _ => format!("{} selected", describe_count(parts.len())),
-            });
+            match (&prefab, &named, parts.as_slice()) {
+                (Some(name), ..) => {
+                    ui.label(
+                        egui::RichText::new(format!("{PREFAB_MARK} Prefab: {name}")).strong().color(PREFAB_COLOR),
+                    )
+                    .on_hover_text(
+                        "A placed prefab. Its objects stay together: they move, turn, copy and delete as one, and \
+                         cannot be changed one by one until the prefab is broken up.",
+                    );
+                }
+                (None, Some(name), _) => {
+                    ui.strong(name);
+                }
+                (None, None, [part]) => {
+                    ui.strong(part_label(&data, building, *part));
+                }
+                (None, None, _) => {
+                    ui.strong(format!("{} selected", describe_count(parts.len())));
+                }
+            }
             clear = ui.small_button("Clear").on_hover_text("Clear the selection (Esc)").clicked();
         });
-        let (mut turn, mut delete, mut duplicate) = (None, false, false);
+        match (&prefab, &named, parts.as_slice()) {
+            (Some(_), ..) => {
+                ui.label(egui::RichText::new(describe_count(parts.len())).weak());
+            }
+            // What a part the user named is.
+            (None, Some(_), [part]) => {
+                ui.label(egui::RichText::new(part_label(&data, building, *part)).weak());
+            }
+            _ => {}
+        }
+        let (mut turn, mut delete, mut duplicate, mut break_up) = (None, false, false, false);
         ui.horizontal(|ui| {
             if ui.button("⟲ Turn").on_hover_text("Turn a quarter round anticlockwise (Q)").clicked() {
                 turn = Some(-90.0);
@@ -1417,8 +1540,12 @@ impl ExteriorView {
             if ui.button("Delete").on_hover_text("Delete").clicked() {
                 delete = true;
             }
+            let hover = "Turns the prefab back into separate objects, each of which can then be changed";
+            if prefab.is_some() && ui.button("Break Prefab").on_hover_text(hover).clicked() {
+                break_up = true;
+            }
         });
-        if let [part] = parts.as_slice() {
+        if let ([part], None) = (parts.as_slice(), &prefab) {
             self.show_inside_part_fields(ui, *part, &data, library, references);
         }
         if clear {
@@ -1434,6 +1561,9 @@ impl ExteriorView {
         }
         if delete {
             self.delete_inside_selection(library);
+        }
+        if let (true, Some(&object)) = (break_up, selected.last()) {
+            self.break_inside_prefab(object, library);
         }
     }
 
@@ -1710,13 +1840,22 @@ impl ExteriorView {
     }
 
     /// How the inside is drawn and moved: the outside round it, snapping, the game's lighting.
-    fn show_inside_view_options(&mut self, ui: &mut egui::Ui, library: &mut Arena2Library) {
+    fn show_inside_view_options(
+        &mut self,
+        ui: &mut egui::Ui,
+        library: &mut Arena2Library,
+        options: &mut ViewOptions,
+    ) {
         let Some(inside) = self.inside_mut() else { return };
         ui.horizontal(|ui| {
-            ui.checkbox(&mut inside.show_outside, "Show the outside").on_hover_text(
+            let mut is_shown = inside.shows_outside(options);
+            let response = ui.checkbox(&mut is_shown, "Show the outside").on_hover_text(
                 "Draws the building's outside models faded, where they stand in the inside's space, to line the \
                  inside up with them",
             );
+            if response.changed() {
+                options.show_outside = Some(is_shown);
+            }
             if ui.button("Frame").on_hover_text("Point the camera at the whole inside (Home)").clicked() {
                 inside.frame(library);
             }
@@ -1742,26 +1881,31 @@ impl ExteriorView {
             )
             .wrap(),
         );
-        ui.checkbox(&mut inside.view_settings.game_lighting, "Light it as the game does")
+        ui.checkbox(&mut options.insides.game_lighting, "Light it as the game does")
             .on_hover_text("Dim but for each lamp's light, as Daggerfall Unity lights insides");
     }
 
-    /// Daggerfall's buildings whose inside can be copied in place of this one,
-    /// found by what is typed. Returns the one chosen.
-    fn show_daggerfall_insides(
+    /// The buildings whose inside can be copied in place of this one, the
+    /// project's (`own`) before Daggerfall's (`interiors`), found by what is
+    /// typed. Returns the one chosen, and what it is called.
+    fn show_insides_to_copy(
         &mut self,
         ui: &mut egui::Ui,
         interiors: &[(InteriorKey, u8)],
-    ) -> Option<InteriorKey> {
-        let inside = self.inside_mut()?;
+        own: &[OwnInside],
+    ) -> Option<(InteriorKey, String)> {
+        let edit = self.cell_edit.as_mut()?;
+        let this_cell = edit.cell.block_name();
+        let inside = edit.inside.as_mut()?;
+        let this = InteriorKey { block: this_cell, record: inside.building };
         let mut chosen = None;
-        egui::CollapsingHeader::new("Start from one of Daggerfall's insides").id_salt("inside_copy").show(ui, |ui| {
+        egui::CollapsingHeader::new("Start from another inside").id_salt("inside_copy").show(ui, |ui| {
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(
-                        "Puts a copy of the inside of one of Daggerfall's buildings in place of this one (Ctrl+Z \
-                         undoes it). It fits that building's own outside model: give this building the same one, \
-                         or move the inside to fit.",
+                        "Puts a copy of the inside of another building, yours or Daggerfall's, in place of this \
+                         one (Ctrl+Z undoes it). It fits that building's own outside model: give this building the \
+                         same one, or move the inside to fit.",
                     )
                     .weak(),
                 )
@@ -1773,8 +1917,25 @@ impl ExteriorView {
                     .desired_width(f32::INFINITY),
             );
             let search = inside.copy_search.trim().to_lowercase();
+            let mut offer = |ui: &mut egui::Ui, key: &InteriorKey, label: String, kind: u8| {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Use").on_hover_text("Copy its inside in place of this one").clicked() {
+                        chosen = Some((key.clone(), label.clone()));
+                    }
+                    ui.label(format!("{label} · {}", building_type_name(kind)));
+                });
+            };
+            let found = own.iter().filter(|other| {
+                other.key != this
+                    && (other.label.to_lowercase().contains(&search)
+                        || building_type_name(other.building_type).to_lowercase().contains(&search))
+            });
+            for other in found.take(LISTED_INSIDES) {
+                offer(ui, &other.key, other.label.clone(), other.building_type);
+            }
             if search.is_empty() {
-                ui.label(egui::RichText::new(format!("{} buildings; type to find one", interiors.len())).weak());
+                let count = interiors.len();
+                ui.label(egui::RichText::new(format!("{count} of Daggerfall's buildings; type to find one")).weak());
                 return;
             }
             let matches: Vec<&(InteriorKey, u8)> = interiors
@@ -1785,15 +1946,10 @@ impl ExteriorView {
                 })
                 .collect();
             for (key, kind) in matches.iter().take(LISTED_INSIDES) {
-                ui.horizontal(|ui| {
-                    if ui.small_button("Use").on_hover_text("Copy its inside in place of this one").clicked() {
-                        chosen = Some(key.clone());
-                    }
-                    ui.label(format!("{} · {}", key.label(), building_type_name(*kind)));
-                });
+                offer(ui, key, key.label(), *kind);
             }
             if matches.is_empty() {
-                ui.label(egui::RichText::new("None found").weak());
+                ui.label(egui::RichText::new("None of Daggerfall's found").weak());
             } else if matches.len() > LISTED_INSIDES {
                 ui.label(egui::RichText::new(format!("and {} more: type more to narrow it", matches.len() - LISTED_INSIDES)).weak());
             }
@@ -1843,6 +1999,11 @@ mod tests {
 
     use super::super::super::tests::open_library;
     use super::*;
+    use crate::app::headless::{self, click, find_text};
+    use crate::app::room_editor::tests::{corners, same_triangles, Shared};
+    use crate::app::room_editor::{FolderMenuChoice, ObjectMenuChoice};
+    use crate::combine::can_combine_inside;
+    use crate::exterior::uses_climate_textures;
     use crate::project::ProjectOutdoorCell;
 
     /// A project copy of TVRNAL01.RMB in the cell editor, with its tavern's inside open.
@@ -1866,6 +2027,352 @@ mod tests {
         let inside = view.inside().expect("the inside is open");
         let object = inside.parts.iter().position(|found| *found == part).expect("the part is laid out");
         inside.scene.objects[object].position
+    }
+
+    /// The records of the inside open in `view`.
+    fn interior(view: &ExteriorView) -> &crate::arena2::RmbObjects {
+        let edit = view.cell_edit.as_ref().unwrap();
+        &edit.cell.data.buildings[edit.inside.as_ref().unwrap().building].interior
+    }
+
+    /// Right-clicks `part` with `selected` selected, and chooses `choice` in
+    /// its menu once `typed` has typed there.
+    fn choose(
+        view: &mut ExteriorView,
+        selected: &[InsidePart],
+        part: InsidePart,
+        choice: ObjectMenuChoice,
+        typed: impl FnOnce(&mut ObjectMenuText),
+        resources: &mut EditorResources<'_>,
+    ) {
+        let inside = view.inside_mut().unwrap();
+        inside.select(selected.to_vec());
+        let object = inside.parts.iter().position(|found| *found == part).unwrap();
+        view.prepare_inside_menu(Some(object), resources);
+        typed(&mut view.inside_mut().unwrap().menu_text);
+        view.apply_inside_menu(choice, object, resources);
+    }
+
+    fn status(view: &ExteriorView) -> &str {
+        &view.inside().unwrap().status
+    }
+
+    /// The first `count` models of the inside that can be combined.
+    fn plain_models(view: &ExteriorView, count: usize, library: &mut Arena2Library) -> Vec<InsidePart> {
+        let models = interior(view).models.iter().enumerate();
+        let found: Vec<InsidePart> = models
+            .filter(|(_, model)| can_combine_inside(model.model_id, library))
+            .map(|(index, _)| InsidePart::Model(index))
+            .take(count)
+            .collect();
+        assert_eq!(found.len(), count, "the tavern has enough of them");
+        found
+    }
+
+    #[test]
+    fn the_menu_renames_and_groups_the_parts_of_an_inside() {
+        let Some(mut shared) = Shared::open("inside-menu") else { return };
+        let mut view = tavern_inside(&mut shared.library);
+        let mut resources = shared.resources();
+        let original = interior(&view).clone();
+        let person = InsidePart::Person(0);
+
+        // A right-click on a part that is not selected selects it.
+        let letters = ["J", "Jo", "Joan"];
+        choose(
+            &mut view,
+            &[],
+            person,
+            ObjectMenuChoice::Rename,
+            |text| text.rename = "J".into(),
+            &mut resources,
+        );
+        assert_eq!(view.inside().unwrap().selected, [person]);
+        let object = view.inside().unwrap().selected_objects()[0];
+        for letter in &letters[1..] {
+            view.inside_mut().unwrap().menu_text.rename = letter.to_string();
+            view.apply_inside_menu(ObjectMenuChoice::Rename, object, &mut resources);
+        }
+        assert_eq!(view.inside().unwrap().scene.objects[object].name, "Joan");
+        view.undo_cell(resources.library);
+        assert_eq!(*interior(&view), original, "the whole rename is one undo step");
+        view.redo_cell(resources.library);
+
+        // Two parts and the person become a prefab, selected by any one of them.
+        let [table, chair] = plain_models(&view, 2, resources.library)[..] else { unreachable!() };
+        let group = [table, chair, person];
+        let name = |text: &mut ObjectMenuText| text.prefab_name = " Corner ".into();
+        choose(&mut view, &group, chair, ObjectMenuChoice::CreatePrefab, name, &mut resources);
+        assert!(status(&view).starts_with("Created the prefab Corner from 3 parts"), "{}", status(&view));
+        let inside = view.inside_mut().unwrap();
+        inside.select(vec![chair]);
+        assert_eq!(inside.selected.len(), 3);
+        assert_eq!(inside.selected.last(), Some(&chair), "the one clicked stays the main one");
+        inside.toggle(table);
+        assert!(inside.selected.is_empty(), "a prefab is taken out whole");
+
+        // A copy is a prefab of its own.
+        choose(&mut view, &[table], table, ObjectMenuChoice::Duplicate, |_| (), &mut resources);
+        let copy = view.inside().unwrap().selected.clone();
+        assert_eq!(copy.len(), 3);
+        assert!(copy.iter().all(|part| !group.contains(part)));
+        view.delete_inside_selection(resources.library);
+        assert_eq!(interior(&view).people.len(), original.people.len());
+
+        // Placed again from the palette, it stands as it did where it is put, the person as they were.
+        let [prefab] = resources.prefabs.prefabs() else { panic!("one prefab is made") };
+        assert_eq!((prefab.name.as_str(), prefab.objects.len()), ("Corner", 3));
+        assert!(prefab.objects.iter().all(|object| object.prefab.is_none() && object.folder.is_none()));
+        let asset = PlaceableAsset::Prefab { id: prefab.id };
+        let offset = Vec3::new(4.0, 3.2, -2.0);
+        let place = position_of(&view, table) - prefab.objects[0].position + offset;
+        let objects = asset.create_objects(resources.library, resources.prefabs, place, 0.0);
+        view.place_inside(&objects, asset, None, resources.library);
+        assert_eq!(status(&view), "Placed the prefab Corner (3 parts)");
+        let placed = view.inside().unwrap().selected.clone();
+        assert_eq!(placed.len(), 3);
+        for (part, new) in group.iter().zip(&placed) {
+            let moved = position_of(&view, *new) - position_of(&view, *part);
+            assert!(moved.distance(offset) < 0.06, "{part:?} moved {moved}");
+        }
+        let (old, new) = (flat_record(interior(&view), person), flat_record(interior(&view), placed[2]));
+        let (old, new) = (old.unwrap(), new.unwrap());
+        assert_eq!((old.texture, old.faction_id), (new.texture, new.faction_id));
+        assert_eq!(old.flags & FEMALE_FLAG, new.flags & FEMALE_FLAG);
+        let instance = |part| interior(&view).note(part).unwrap().prefab.as_ref().unwrap().instance;
+        assert_ne!(instance(placed[2]), instance(person));
+        assert_eq!(interior(&view).note(placed[2]).unwrap().name.as_deref(), Some("Joan"));
+
+        // Broken up, its parts are selected one by one again, and the copy stays together.
+        choose(&mut view, &[table], table, ObjectMenuChoice::BreakPrefab, |_| (), &mut resources);
+        let inside = view.inside_mut().unwrap();
+        inside.select(vec![chair]);
+        assert_eq!(inside.selected, [chair]);
+        inside.select(vec![placed[1]]);
+        assert_eq!(inside.selected.len(), 3);
+    }
+
+    /// Draws the outliner and the view of the inside open in `view`, without a
+    /// screen, once for each of `events` and then until they settle. Returns
+    /// where each text drawn is.
+    fn draw(
+        context: &egui::Context,
+        view: &mut ExteriorView,
+        resources: &mut EditorResources<'_>,
+        events: &[egui::Event],
+    ) -> Vec<(String, egui::Pos2)> {
+        headless::draw(context, events, |context| {
+            view.show_inside_outliner(context, resources);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(context, |ui| view.show_inside_viewport(ui, resources));
+        })
+    }
+
+    #[test]
+    fn the_outside_is_shown_round_an_empty_inside_until_chosen_otherwise() {
+        let Some(mut shared) = Shared::open("inside-options") else { return };
+        let mut view = tavern_inside(&mut shared.library);
+        let inside = view.inside_mut().unwrap();
+        let mut options = ViewOptions::default();
+        assert!(!inside.shows_outside(&options), "Daggerfall's is furnished");
+        inside.opened_empty = true;
+        assert!(inside.shows_outside(&options));
+        options.show_outside = Some(false);
+        assert!(!inside.shows_outside(&options));
+        inside.opened_empty = false;
+        options.show_outside = Some(true);
+        assert!(inside.shows_outside(&options));
+
+        // An inside is drawn as the program's options say.
+        options.insides.show_flats = false;
+        shared.view_options = options;
+        let mut resources = shared.resources();
+        draw(&egui::Context::default(), &mut view, &mut resources, &[]);
+        assert_eq!(view.inside().unwrap().view_options, options);
+    }
+
+    #[test]
+    fn a_right_click_in_the_view_or_the_outliner_opens_the_menu() {
+        use egui::PointerButton::{Primary, Secondary};
+        let Some(mut shared) = Shared::open("inside-clicks") else { return };
+        let mut view = tavern_inside(&mut shared.library);
+        let mut resources = shared.resources();
+        let context = egui::Context::default();
+        let original = interior(&view).clone();
+        let texts = draw(&context, &mut view, &mut resources, &[]);
+        assert!(find_text(&texts, "Duplicate").is_none(), "no menu is open");
+
+        // In the view: whatever part is under the pointer.
+        let at = egui::pos2(800.0, 450.0);
+        let texts = draw(&context, &mut view, &mut resources, &click(at, Secondary));
+        let inside = view.inside().unwrap();
+        let [part] = inside.selected[..] else { panic!("the part under the pointer is selected") };
+        for entry in ["Rename", "Duplicate", "Delete", "Select All Within", "Create Object List"] {
+            assert!(find_text(&texts, entry).is_some(), "{entry} is in the menu: {texts:?}");
+        }
+        for entry in ["Tie action to…", "Break Prefab", "Create Prefab", "Combine Objects"] {
+            assert!(find_text(&texts, entry).is_none(), "{entry} is not for one part");
+        }
+        let button = find_text(&texts, "Duplicate").unwrap();
+        let texts = draw(&context, &mut view, &mut resources, &click(button, Primary));
+        assert!(find_text(&texts, "Duplicate").is_none(), "a choice closes the menu");
+        let copy = view.inside().unwrap().selected.clone();
+        assert!(copy.len() == 1 && copy[0] != part, "the copy is selected");
+        view.undo_cell(resources.library);
+        assert_eq!(*interior(&view), original);
+
+        // In the outliner, on one of several selected rows: the menu is for them all.
+        let plain = plain_models(&view, 2, resources.library);
+        let inside = view.inside_mut().unwrap();
+        inside.select(plain.clone());
+        inside.scroll_to_selection = true;
+        let row = inside.parts.iter().position(|found| *found == plain[0]).unwrap();
+        let name = crate::app::room_editor::object_display_name(
+            &inside.scene.objects[row],
+            resources.custom_names,
+            resources.catalog,
+        );
+        // The list scrolls to them over a few frames.
+        let mut texts = Vec::new();
+        for _ in 0..20 {
+            texts = draw(&context, &mut view, &mut resources, &[]);
+        }
+        let shown = texts.iter().find(|(text, at)| {
+            text.starts_with(&format!("{name}  ·")) && (60.0..890.0).contains(&at.y) && at.x < 230.0
+        });
+        let (_, at) = shown.unwrap_or_else(|| panic!("the row of {name} is shown: {texts:?}"));
+        let same_name = texts.iter().filter(|(text, _)| text.starts_with(&format!("{name}  ·"))).count();
+        println!("{same_name} rows are called {name}");
+        let texts = draw(&context, &mut view, &mut resources, &click(*at, Secondary));
+        assert_eq!(view.inside().unwrap().selected, plain, "the selection stays");
+        assert!(find_text(&texts, "2 objects selected").is_some(), "{texts:?}");
+        assert!(find_text(&texts, "Create Prefab").is_some());
+        let button = find_text(&texts, "Combine Objects").expect("several parts can be combined");
+        draw(&context, &mut view, &mut resources, &click(button, Primary));
+        assert_eq!(resources.custom_models.models().len(), 1, "{}", status(&view));
+        assert_eq!(interior(&view).models.len(), original.models.len() - 1);
+    }
+
+    #[test]
+    fn combining_inside_leaves_one_model_that_looks_the_same() {
+        let Some(mut shared) = Shared::open("inside-combine") else { return };
+        let mut view = tavern_inside(&mut shared.library);
+        let mut resources = shared.resources();
+        let original = interior(&view).clone();
+        let plain = plain_models(&view, 6, resources.library);
+        // Those that cannot be part of it: a room with an exit, a person, and furniture with a use.
+        let inside = view.inside().unwrap();
+        let room = inside.parts[inside.exits[0].object];
+        let used = original.models.iter().position(|model| {
+            crate::buildings::furniture_use(model.model_id, crate::buildings::HOUSE_2).is_some()
+        });
+        let person = InsidePart::Person(0);
+        let mut selected = plain.clone();
+        selected.extend([room, person]);
+        selected.extend(used.map(InsidePart::Model));
+        let kept = selected.len() - plain.len();
+
+        let climate = ClimateTextures::new(view.climate, Season::Summer);
+        let drawn_with = |object: &SceneObject, own| match uses_climate_textures(object) {
+            true => climate.apply(own),
+            false => own,
+        };
+        let object_of = |view: &ExteriorView, part: InsidePart| {
+            let inside = view.inside().unwrap();
+            let index = inside.parts.iter().position(|found| *found == part).unwrap();
+            inside.scene.objects[index].clone()
+        };
+        let before: Vec<SceneObject> = plain.iter().map(|&part| object_of(&view, part)).collect();
+        let looks = corners(&before, drawn_with, resources.library);
+        let exits = view.inside().unwrap().exits.len();
+
+        let name = |text: &mut ObjectMenuText| text.combined_name = "Furnishings".into();
+        choose(&mut view, &selected, plain[0], ObjectMenuChoice::CombineObjects, name, &mut resources);
+        let message = status(&view).to_string();
+        assert!(message.starts_with("Combined 6 models into Furnishings"), "{message}");
+        assert!(message.contains(&format!("{kept} selected objects stay separate")), "{message}");
+        assert_eq!(interior(&view).models.len(), original.models.len() - 5);
+        assert_eq!(interior(&view).people, original.people);
+        assert_eq!(view.inside().unwrap().exits.len(), exits, "every way out still works");
+        let [made] = resources.custom_models.models() else { panic!("one custom model is made") };
+        assert_eq!(made.name, "Furnishings");
+        assert!(resources.library.custom_model_files(made.id).is_some(), "an export can carry it");
+        let [combined] = view.inside().unwrap().selected[..] else { panic!("it is selected") };
+        let after = [object_of(&view, combined)];
+        assert!(after[0].is_model(made.id));
+        assert!(same_triangles(&looks, &corners(&after, drawn_with, resources.library)), "it looks the same");
+
+        // One undo step brings them back, and the model stays in the palette.
+        view.undo_cell(resources.library);
+        assert_eq!(*interior(&view), original);
+        assert_eq!(resources.custom_models.models().len(), 1);
+
+        // A prefab's model is called after it, and what is left of the prefab stays one with it.
+        let group = [plain[0], plain[1], person];
+        let name = |text: &mut ObjectMenuText| text.prefab_name = "Nook".into();
+        choose(&mut view, &group, person, ObjectMenuChoice::CreatePrefab, name, &mut resources);
+        choose(&mut view, &[person], person, ObjectMenuChoice::CombineObjects, |_| (), &mut resources);
+        assert_eq!(resources.custom_models.models()[1].name, "Nook");
+        assert_eq!(view.inside().unwrap().selected.len(), 2);
+        assert!(interior(&view).note(person).unwrap().prefab.is_some());
+
+        // With nothing that can be combined, it says so. (The room's place moved up meanwhile.)
+        let inside = view.inside().unwrap();
+        let room = inside.parts[inside.exits[0].object];
+        choose(&mut view, &[room, person], person, ObjectMenuChoice::CombineObjects, |_| (), &mut resources);
+        assert!(status(&view).starts_with("Nothing to combine"), "{}", status(&view));
+        assert_eq!(resources.custom_models.models().len(), 2);
+    }
+
+    #[test]
+    fn object_lists_organise_an_inside() {
+        let Some(mut shared) = Shared::open("inside-lists") else { return };
+        let mut view = tavern_inside(&mut shared.library);
+        let mut resources = shared.resources();
+        let original = interior(&view).clone();
+
+        // Everything standing in the biggest room goes in a list with it.
+        let room = (0..original.models.len())
+            .filter(|&index| original.models[index].object_type != PROP_OBJECT_TYPE)
+            .max_by(|&a, &b| {
+                let mut size = |index: usize| {
+                    resources
+                        .library
+                        .model(original.models[index].model_id)
+                        .map_or(0.0, |mesh| mesh.bounding_radius())
+                };
+                size(a).total_cmp(&size(b))
+            })
+            .map(InsidePart::Model)
+            .unwrap();
+        choose(&mut view, &[], room, ObjectMenuChoice::SelectAllWithin, |_| (), &mut resources);
+        let within = view.inside().unwrap().selected.clone();
+        assert!(within.len() > 1 && within.contains(&room), "{}", status(&view));
+        let name = |text: &mut ObjectMenuText| text.list_name = "Common room".into();
+        choose(&mut view, &[room], room, ObjectMenuChoice::CreateObjectList, name, &mut resources);
+        let inside = view.inside().unwrap();
+        let [list] = inside.scene.folders().try_into().unwrap();
+        assert_eq!(list.name, "Common room");
+        assert_eq!(inside.scene.folder_members(list.id).len(), within.len());
+
+        // A part taken out of it is listed by what it is; the list is renamed as one step, then removed.
+        let other = *within.iter().find(|part| **part != room).unwrap();
+        choose(&mut view, &[other], other, ObjectMenuChoice::LeaveObjectList, |_| (), &mut resources);
+        assert!(interior(&view).note(other).is_none());
+        let listed = interior(&view).clone();
+        view.inside_mut().unwrap().rename_recorded = false;
+        for name in ["T", "Taproom"] {
+            view.inside_mut().unwrap().folder_rename = name.to_string();
+            view.apply_inside_folder_menu(FolderMenuChoice::Rename, list.id, resources.library);
+        }
+        assert_eq!(view.inside().unwrap().scene.folders()[0].name, "Taproom");
+        view.undo_cell(resources.library);
+        assert_eq!(*interior(&view), listed);
+        view.apply_inside_folder_menu(FolderMenuChoice::SelectAll, list.id, resources.library);
+        assert_eq!(view.inside().unwrap().selected.len(), within.len() - 1);
+        view.apply_inside_folder_menu(FolderMenuChoice::Delete, list.id, resources.library);
+        assert_eq!(*interior(&view), original, "nothing is left of the list");
     }
 
     #[test]

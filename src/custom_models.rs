@@ -30,11 +30,11 @@ pub const FIRST_CUSTOM_MODEL_ID: u32 = 8_000_000;
 /// model, its materials as records); Daggerfall's archives are below 512.
 const CUSTOM_TEXTURE_ARCHIVE_BASE: u16 = 0xF000;
 /// How many models can have textures of their own (the archive numbers left).
-const MAX_CUSTOM_TEXTURE_ARCHIVES: u32 = 0x0FFF;
+pub(crate) const MAX_CUSTOM_TEXTURE_ARCHIVES: u32 = 0x0FFF;
 /// Side of the texture made for a material that has a colour but no image, in pixels.
 const COLOUR_TEXTURE_SIDE: u32 = 4;
 /// Colour of a material without colour or image.
-const DEFAULT_COLOUR: [f32; 3] = [0.8, 0.8, 0.8];
+pub(crate) const DEFAULT_COLOUR: [f32; 3] = [0.8, 0.8, 0.8];
 /// The most nodes of a glTF scene that are visited (a scene whose nodes loop
 /// round would go on for ever).
 const MAX_NODE_VISITS: usize = 100_000;
@@ -284,6 +284,16 @@ impl CustomModelLibrary {
             None => self.models.push(model.clone()),
         }
         Ok(model)
+    }
+
+    /// The shape of each part of the imported model `id`, as saved.
+    pub(crate) fn geometry(&self, id: u32) -> Result<Vec<SubmeshFile>, String> {
+        let folder = self.folder.as_ref().ok_or("This system has no folder to keep imported models in")?;
+        let path = folder.join(model_file_name(id));
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("could not read '{}': {error}", path.display()))?;
+        let file: ModelFile = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        Ok(file.submeshes)
     }
 
     /// The folder Blender converts `.blend` files in, if there is a folder for models.

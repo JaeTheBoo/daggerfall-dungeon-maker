@@ -18,21 +18,23 @@ use glam::Vec3;
 use super::entrance_picker::{entrance_label, EntrancePicker, EntranceRequest};
 use super::project_panel::{DragPayload, OpenedItem};
 use super::room_browser::show_room_name_field;
+use super::view_options::ViewOptions;
 use super::viewport_tools::{
     aspect_ratio, draw_unclosed_openings, find_unclosed_openings, handle_camera_input, paint_scene,
-    size_in_pixels, EditorResources, ViewportProjection, UNCLOSED_CHECK_INTERVAL,
+    size_in_pixels, EditorResources, UnclosedOpening, ViewportProjection, UNCLOSED_CHECK_INTERVAL,
 };
 use super::world_map::{occupant, MapChoice, MapPickRequest, PlacedKind, WorldMapPicker};
 use crate::arena2::{Arena2Library, DungeonDefinition, LocationType, MapPixel, WorldMap, RDB_BLOCK_SIDE};
 use crate::camera::OrbitCamera;
 use crate::custom_names::CustomNames;
 use crate::doors::{dungeon_switched_off, DoorCell, OVERLAP_DISTANCE};
+use crate::doorways::{CellDoorways, PlacedDoorways};
 use crate::dungeon_textures::{DungeonIdentity, DungeonTextures};
 use crate::encounters::DungeonType;
 use crate::music::{DungeonSong, MusicPlayer, DUNGEON_SONGS};
 use crate::picking::{intersect_horizontal_plane, pick_object, PickOptions};
 use crate::project::{CellCategory, DungeonLocation, ItemId, Project, ProjectDungeonRoom};
-use crate::render::{FrameRequest, RoomOutline, ViewSettings, ViewportTarget};
+use crate::render::{FrameRequest, RoomOutline, ViewportTarget};
 use crate::scene::{ObjectId, Scene, SceneObject};
 
 /// Something the user did in the dungeon's properties panel, for the application to carry out.
@@ -131,6 +133,8 @@ pub struct DungeonRoom {
     /// Whether the cell has a start marker, where the player is placed on
     /// entering the dungeon, so it can be the start cell.
     pub has_start_marker: bool,
+    /// Its doorways on its edge, once found for the cell as it is now.
+    doorways: Option<CellDoorways>,
 }
 
 /// State of the dungeon view.
@@ -148,7 +152,8 @@ pub struct DungeonView {
     /// The water surface of each cell that has water.
     water_planes: Vec<Vec3>,
     camera: OrbitCamera,
-    view_settings: ViewSettings,
+    /// How it is drawn: the program's options, as they were when it was last drawn.
+    view_options: ViewOptions,
     grid_height: f32,
     target: ViewportTarget,
     hovered_room: Option<usize>,
@@ -178,7 +183,7 @@ pub struct DungeonView {
     move_room_request: Option<RoomMove>,
     /// Openings that lead to empty space, shown as yellow panes; `None` until
     /// found (the openings Daggerfall leaves open are learned in the background first).
-    unclosed: Option<Vec<crate::connectors::UnclosedFace>>,
+    unclosed: Option<Vec<UnclosedOpening>>,
     /// Whether the dungeon changed since the openings were last checked, and when they were.
     unclosed_stale: bool,
     unclosed_checked_at: f64,
@@ -194,8 +199,6 @@ pub struct DungeonView {
     box_rooms: Vec<usize>,
     /// Cells the user chose to merge, for the application to merge.
     merge_request: Option<Vec<usize>>,
-    /// Whether the dungeon's skybox is drawn (View > Skybox).
-    show_skybox: bool,
     /// Whether the dungeon has a skybox to draw.
     has_skybox: bool,
     /// What the game picks the dungeon's textures from, if known (see [`Self::set_identity`]).
@@ -278,6 +281,7 @@ impl DungeonView {
                     project_room,
                     layout_index,
                     edited: false,
+                    doorways: None,
                 }),
                 Err(error) => {
                     problems.push(format!("{}: {error}", placement.block_name));
@@ -295,7 +299,7 @@ impl DungeonView {
             room_outlines: Vec::new(),
             water_planes: Vec::new(),
             camera: OrbitCamera::default(),
-            view_settings: ViewSettings::default(),
+            view_options: ViewOptions::default(),
             grid_height: 0.0,
             target: ViewportTarget::default(),
             hovered_room: None,
@@ -320,7 +324,6 @@ impl DungeonView {
             selection_box_start: None,
             box_rooms: Vec::new(),
             merge_request: None,
-            show_skybox: true,
             has_skybox: false,
             identity: None,
             textures: None,
@@ -389,7 +392,7 @@ impl DungeonView {
                 response.interact_pointer_pos().and_then(|pointer| self.floor_point(projection, pointer));
             if let (Some(room_index), Some(start)) = (self.hovered_room, start) {
                 if let Some(room) = self.rooms.get(room_index) {
-                    let from = grid_spot(room.origin + Vec3::splat(RDB_BLOCK_SIDE * 0.5));
+                    let from = room.spot();
                     self.room_drag =
                         Some(RoomDrag { room_index, grab_offset: start - room.origin, from, to: from });
                 }
@@ -422,9 +425,7 @@ impl DungeonView {
 
     /// Whether no cell but `room_index` is at grid spot `spot`.
     fn spot_is_free_for(&self, room_index: usize, spot: (i32, i32)) -> bool {
-        !self.rooms.iter().enumerate().any(|(index, room)| {
-            index != room_index && grid_spot(room.origin + Vec3::splat(RDB_BLOCK_SIDE * 0.5)) == spot
-        })
+        !self.rooms.iter().enumerate().any(|(index, room)| index != room_index && room.spot() == spot)
     }
 
     /// Returns, once, the cells the user chose to merge.
@@ -436,9 +437,8 @@ impl DungeonView {
     /// this one replaces (for example after its cells were merged).
     pub fn keep_view_of(&mut self, old: &DungeonView) {
         self.camera = old.camera.clone();
-        self.view_settings = old.view_settings;
+        self.view_options = old.view_options;
         self.grid_height = old.grid_height;
-        self.show_skybox = old.show_skybox;
     }
 
     /// Selects the cells inside a selection box while it is dragged (with
@@ -550,6 +550,7 @@ impl DungeonView {
             project_room,
             layout_index,
             edited: false,
+            doorways: None,
         });
         self.rebuild_combined_scene();
         if was_empty {
@@ -563,7 +564,7 @@ impl DungeonView {
 
     /// Whether a cell of the dungeon is at grid spot `spot`.
     fn spot_is_taken(&self, spot: (i32, i32)) -> bool {
-        self.rooms.iter().any(|room| grid_spot(room.origin) == spot)
+        self.rooms.iter().any(|room| room.spot() == spot)
     }
 
     /// Follows a cell dragged over the view from the project panel: loads it
@@ -658,6 +659,7 @@ impl DungeonView {
                         scene.remove_exit_doors();
                     }
                     room.scene = scene;
+                    room.doorways = None;
                 }
             }
         }
@@ -701,6 +703,7 @@ impl DungeonView {
         if room.scene.objects != objects {
             room.scene.objects = objects.to_vec();
             room.edited = true;
+            room.doorways = None;
             if room.project_room.is_some() {
                 room.has_exit = objects.iter().any(SceneObject::is_exit_door);
             }
@@ -722,8 +725,11 @@ impl DungeonView {
 
     /// Gives room `room_index` the category `category`, changed in its room window.
     pub fn set_room_category(&mut self, room_index: usize, category: CellCategory) {
-        if let Some(room) = self.rooms.get_mut(room_index) {
+        if let Some(room) = self.rooms.get_mut(room_index).filter(|room| room.category != category) {
             room.category = category;
+            // Border cells' outer doorways may open onto nothing, others' may not.
+            room.doorways = None;
+            self.unclosed_stale = true;
         }
     }
 
@@ -746,20 +752,20 @@ impl DungeonView {
     }
 
     /// Adds the View menu entries.
-    pub fn view_menu(&mut self, ui: &mut egui::Ui, library: &mut Arena2Library) {
+    pub fn view_menu(&mut self, ui: &mut egui::Ui, library: &mut Arena2Library, options: &mut ViewOptions) {
         if ui.add(egui::Button::new("Frame dungeon").shortcut_text("Home")).clicked() {
             self.frame_dungeon(library);
             ui.close_menu();
         }
         ui.separator();
-        ui.add_enabled(self.has_skybox, egui::Checkbox::new(&mut self.show_skybox, "Skybox"))
+        ui.add_enabled(self.has_skybox, egui::Checkbox::new(&mut options.show_skybox, "Skybox"))
             .on_hover_text(
                 "Draws the dungeon's skybox behind it, as Daggerfall Unity shows it with the .dfmod",
             )
             .on_disabled_hover_text(
                 "The dungeon has no skybox: tick Skybox in its properties and choose an image",
             );
-        super::room_editor::view_settings_menu(ui, &mut self.view_settings);
+        super::room_editor::view_settings_menu(ui, &mut options.dungeons);
     }
 
     /// Handles keyboard shortcuts for the dungeon view.
@@ -1339,6 +1345,7 @@ impl DungeonView {
         project: &Project,
         skybox: Option<&std::path::Path>,
     ) -> Option<usize> {
+        self.view_options = *resources.view_options;
         self.has_skybox = skybox.is_some();
         self.textures = resources.dungeon_textures(self.identity.as_ref());
         if self.doors_stale {
@@ -1389,7 +1396,7 @@ impl DungeonView {
                 || self.selected_rooms.contains(&room_index)
                 || self.box_rooms.contains(&room_index);
         }
-        let sky = skybox.filter(|_| self.show_skybox);
+        let sky = skybox.filter(|_| self.view_options.show_skybox);
         let request = FrameRequest {
             scene: Some(&self.combined_scene),
             camera: &self.camera,
@@ -1405,7 +1412,7 @@ impl DungeonView {
             context_scene: drop_spot.and(self.drop_preview.as_ref()).map(|preview| &preview.placed),
             water_planes: &self.water_planes,
             room_outlines: &room_outlines,
-            settings: &self.view_settings,
+            settings: &self.view_options.dungeons,
             grid_height: self.grid_height,
             snap_grid_spacing: None,
             size_in_pixels: size_in_pixels(ui, rect),
@@ -1414,7 +1421,7 @@ impl DungeonView {
             climate_textures: None,
             warned_objects: &self.switched_off_doors,
             entrance_boxes: &[],
-            lighting: match self.view_settings.game_lighting {
+            lighting: match self.view_options.dungeons.game_lighting {
                 true => crate::lighting::GameLighting::Dungeon,
                 false => crate::lighting::GameLighting::Off,
             },
@@ -1523,7 +1530,7 @@ impl DungeonView {
         library: &mut Arena2Library,
     ) -> Option<usize> {
         let ray = self.camera.ray_through(projection.screen_to_ndc(pointer), aspect_ratio(projection.rect));
-        let settings = &self.view_settings;
+        let settings = &self.view_options.dungeons;
         let options = PickOptions {
             ignore_back_faces: settings.cull_back_faces,
             include_models: settings.show_models,
@@ -1597,17 +1604,34 @@ impl DungeonView {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(UNCLOSED_CHECK_INTERVAL));
             return;
         }
+        let cells: Vec<PlacedDoorways> = self
+            .rooms
+            .iter_mut()
+            .map(|room| {
+                let doorways = room.doorways.get_or_insert_with(|| {
+                    let is_daggerfalls = room.project_room.is_none();
+                    let objects = &room.scene.objects;
+                    CellDoorways::find(room.category, is_daggerfalls, objects, resources.library)
+                });
+                PlacedDoorways { doorways: doorways.clone(), spot: room.spot() }
+            })
+            .collect();
         let objects = &self.combined_scene.objects;
         let found = find_unclosed_openings(
             objects,
             objects.len(),
-            false,
+            &cells,
+            cells.len(),
             resources.library,
             resources.catalog,
             &mut self.open_faces,
         );
-        if found.is_some() {
-            self.unclosed = found;
+        if let Some(mut found) = found {
+            found.retain(|opening| match self.rooms.get(opening.cell) {
+                Some(room) if room.project_room.is_none() => !opening.is_inside_cell(room.spot()),
+                _ => true,
+            });
+            self.unclosed = Some(found);
             self.unclosed_stale = false;
             self.unclosed_checked_at = now;
         }
@@ -1626,13 +1650,8 @@ impl DungeonView {
             return;
         }
         let mut cells: Vec<String> = Vec::new();
-        for face in unclosed {
-            let Some(room_index) =
-                self.combined_scene.objects.get(face.owner).map(|object| object.group_index)
-            else {
-                continue;
-            };
-            let Some(room) = self.rooms.get(room_index) else { continue };
+        for opening in unclosed {
+            let Some(room) = self.rooms.get(opening.cell) else { continue };
             let name = match room.project_room.and_then(|room_id| details.project.room(room_id)) {
                 Some(project_room) => project_room.name.clone(),
                 None => details.custom_names.room_label(&room.block_name),
@@ -1646,7 +1665,8 @@ impl DungeonView {
         ui.colored_label(WARNING_COLOR, "⚠ Not all rooms are closed").on_hover_text(
             "Pieces such as halls have openings that join other pieces. These lead out into empty space, \
              where the player could see or fall out of the dungeon. They are marked with yellow panes in the \
-             view. This is only a warning: it does not stop saving or exporting.",
+             view. Doorways on the side of a cell are closed by putting another cell there: a border cell \
+             (B) ends the dungeon on that side. This is only a warning: it does not stop saving or exporting.",
         );
         ui.label(
             egui::RichText::new(format!("{count}{openings} to empty space, in {}", cells.join(", ")))
@@ -1939,14 +1959,12 @@ fn grid_spot(point: Vec3) -> (i32, i32) {
 }
 
 /// The cell `payload` drags, if it is one: its block name and project cell
-/// id, and its name. A project cell made from nothing has no block name of its
-/// own, so its name stands in.
+/// id, and its name.
 fn dragged_cell(payload: &DragPayload, project: &Project) -> Option<((String, Option<ItemId>), String)> {
     match payload {
         DragPayload::Project(id) => {
             let room = project.room(*id)?;
-            let block_name = room.based_on.clone().unwrap_or_else(|| room.name.clone());
-            Some(((block_name, Some(room.id)), room.name.clone()))
+            Some(((room.placed_block_name(), Some(room.id)), room.name.clone()))
         }
         DragPayload::Daggerfall(OpenedItem::DaggerfallRoom(name)) => {
             Some(((name.clone(), None), name.clone()))
@@ -1999,6 +2017,12 @@ fn make_start_button(ui: &mut egui::Ui, room: &DungeonRoom) -> bool {
 }
 
 impl DungeonRoom {
+    /// The grid spot the cell is at.
+    fn spot(&self) -> (i32, i32) {
+        // Of its middle, which rounding cannot put in the next cell.
+        grid_spot(self.origin + Vec3::splat(RDB_BLOCK_SIDE * 0.5))
+    }
+
     /// Why the cell cannot be the dungeon's start cell; empty if it can.
     pub fn start_problems(&self) -> Vec<&'static str> {
         let mut problems = Vec::new();
@@ -2026,7 +2050,7 @@ fn cell_has_exit(block_name: &str, library: &mut Arena2Library) -> bool {
 
 /// The category of the cell `placement` uses: that of its project room
 /// `project_room`, or of the Daggerfall block it names.
-fn cell_category(
+pub(super) fn cell_category(
     placement: &ProjectDungeonRoom,
     project_room: Option<ItemId>,
     project: &Project,
@@ -2054,4 +2078,163 @@ pub(super) fn load_room_scene(
         scene.remove_exit_doors();
     }
     Ok((scene, None))
+}
+
+#[cfg(test)]
+mod tests {
+    //! These read a real Daggerfall installation (see the room editor's tests).
+
+    use super::*;
+    use crate::app::headless;
+    use crate::app::room_editor::tests::Shared;
+    use crate::connectors::OpeningsLeftOpen;
+    use crate::random_dungeon::{daggerfall_cells, generate, project_cells, RandomDungeonOptions};
+
+    /// How many openings of the dungeon of `rooms` are marked, and what the properties panel says of them.
+    fn marked(rooms: &[ProjectDungeonRoom], project: &Project, shared: &mut Shared) -> (usize, String) {
+        let (mut view, problems) = DungeonView::load("Test", "", None, rooms, project, &mut shared.library);
+        assert!(problems.is_empty(), "{problems:?}");
+        let names = CustomNames::default();
+        let details = DungeonDetails {
+            read_only: false,
+            based_on: None,
+            project,
+            custom_names: &names,
+            location: DungeonLocation::default(),
+            world: None,
+            other_dungeons: &[],
+            daggerfall_dungeons: &[],
+            game_song: None,
+            ids: None,
+        };
+        let mut resources = shared.resources();
+        let texts = headless::draw(&egui::Context::default(), &[], |context| {
+            view.show_properties(context, &details);
+            egui::CentralPanel::default().show(context, |ui| view.show(ui, &mut resources, project, None));
+        });
+        let said = texts
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .filter(|text| text.contains("Not all rooms are closed") || text.contains("to empty space"));
+        let said = said.collect::<Vec<_>>().join(" / ");
+        (view.unclosed.expect("the openings are found").len(), said)
+    }
+
+    #[test]
+    fn the_view_menus_choices_hold_for_the_next_dungeon_and_in_every_open_view() {
+        use crate::app::headless::{click, find_text};
+        let Some(mut shared) = Shared::open("dungeon-options") else { return };
+        let project = Project::default();
+        let mut load = |block_name| {
+            DungeonView::load("Test", "", None, &[room(block_name, (0, 0))], &project, &mut shared.library).0
+        };
+        let (mut first, mut open_too, mut next) =
+            (load("N0000004.RDB"), load("N0000004.RDB"), load("N0000012.RDB"));
+        let context = egui::Context::default();
+        let mut resources = shared.resources();
+        let mut draw = |view: &mut DungeonView, events: &[egui::Event]| {
+            headless::draw(&context, events, |context| {
+                egui::SidePanel::left("menu")
+                    .show(context, |ui| view.view_menu(ui, resources.library, resources.view_options));
+                egui::CentralPanel::default()
+                    .show(context, |ui| view.show(ui, &mut resources, &project, None));
+            })
+        };
+        draw(&mut open_too, &[]);
+        let texts = draw(&mut first, &[]);
+        assert!(first.view_options.dungeons.show_grid && !first.view_options.dungeons.game_lighting);
+        for entry in ["Grid", "Game lighting"] {
+            let at = find_text(&texts, entry).unwrap();
+            draw(&mut first, &click(at, egui::PointerButton::Primary));
+        }
+        for view in [&mut first, &mut open_too, &mut next] {
+            draw(view, &[]);
+            let settings = view.view_options.dungeons;
+            assert!(!settings.show_grid && settings.game_lighting, "{settings:?}");
+        }
+        // Settlements and insides keep their own.
+        let defaults = ViewOptions::default();
+        assert_eq!(next.view_options.settlements, defaults.settlements);
+        assert_eq!(next.view_options.insides, defaults.insides);
+    }
+
+    fn room(block_name: &str, (grid_x, grid_z): (i32, i32)) -> ProjectDungeonRoom {
+        ProjectDungeonRoom {
+            block_name: block_name.into(),
+            grid_x,
+            grid_z,
+            is_starting_block: (grid_x, grid_z) == (0, 0),
+            room: None,
+        }
+    }
+
+    #[test]
+    fn the_warning_finds_every_doorway_that_leads_nowhere() {
+        let Some(mut shared) = Shared::open("unclosed") else { return };
+        let left_open = OpeningsLeftOpen::learn(&mut shared.library);
+        shared.catalog.openings_left_open = Some(std::sync::Arc::new(left_open));
+        let project = Project::default();
+
+        // Every interior and water cell, alone: its eight doorways, each marked once.
+        let interiors: Vec<String> = daggerfall_cells(&shared.library)
+            .into_iter()
+            .filter(|cell| cell.category != CellCategory::Border)
+            .map(|cell| cell.block_name)
+            .collect();
+        assert_eq!(interiors.len(), 123);
+        let borders = [(0, 1), (0, -1), (1, 0), (-1, 0)].map(|spot| room("B0000003.RDB", spot));
+        for name in &interiors {
+            let mut rooms = vec![room(name, (0, 0))];
+            let (count, said) = marked(&rooms, &project, &mut shared);
+            assert_eq!(count, 8, "{name}");
+            assert!(said.contains("Not all rooms are closed"), "{said}");
+            rooms.extend(borders.iter().cloned());
+            let (count, said) = marked(&rooms, &project, &mut shared);
+            assert_eq!(count, 0, "{name} with a border cell on every side: {said}");
+            assert_eq!(said, "");
+        }
+
+        // A side without its border cell is found, and only that side.
+        let mut rooms = vec![room("N0000004.RDB", (0, 0))];
+        rooms.extend(borders[1..].iter().cloned());
+        let (count, said) = marked(&rooms, &project, &mut shared);
+        assert_eq!(count, 2, "{said}");
+        assert!(said.contains("2 openings lead to empty space, in N0000004"), "{said}");
+    }
+
+    #[test]
+    fn random_dungeons_have_no_openings_to_nowhere() {
+        let Some(mut shared) = Shared::open("random") else { return };
+        let left_open = OpeningsLeftOpen::learn(&mut shared.library);
+        shared.catalog.openings_left_open = Some(std::sync::Arc::new(left_open));
+        let mut project = Project::default();
+        // Copies of Daggerfall's cells are fit to use, an empty cell is not.
+        let mut library = Arena2Library::open(shared.library.root()).unwrap();
+        for name in ["N0000012.RDB", "B0000005.RDB"] {
+            let scene = Scene::from_rdb_block(&library.rdb_block(name).unwrap());
+            let id = project.add_empty_room(&format!("My {name}"));
+            let room = project.room_mut(id).unwrap();
+            room.based_on = Some(name.to_string());
+            room.category = CellCategory::of_block(name).unwrap();
+            room.objects = scene.objects;
+        }
+        project.add_empty_room("Empty");
+        let (own, unfit) = project_cells(&project, &mut library);
+        assert_eq!(own.len(), 2, "{unfit:?}");
+        assert!(own[0].can_start && !own[1].can_start);
+        assert_eq!(unfit, ["Empty: has 0 of the 8 doorways"]);
+
+        let daggerfall = daggerfall_cells(&library);
+        for seed in 0..60 {
+            let interior_cells = 1 + seed as usize % 9;
+            let options = RandomDungeonOptions { interior_cells, water: seed % 4 != 0 };
+            let own = if seed % 2 == 0 { &own[..] } else { &[] };
+            let rooms = generate(options, own, &daggerfall, seed).unwrap();
+            let (count, said) = marked(&rooms, &project, &mut shared);
+            assert_eq!(count, 0, "seed {seed}: {said} {rooms:?}");
+            let (view, _) = DungeonView::load("Test", "", None, &rooms, &project, &mut library);
+            let start = view.rooms.iter().find(|room| room.is_starting_block).unwrap();
+            assert!(start.start_problems().is_empty(), "seed {seed}: {:?}", start.start_problems());
+        }
+    }
 }

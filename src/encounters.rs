@@ -39,6 +39,9 @@ const DUNGEON_TYPE_NAMES: [&str; DUNGEON_TYPE_COUNT] = [
 ];
 
 impl DungeonType {
+    /// The type of Daggerfall's cemeteries, which are built from `M` cells.
+    pub const CEMETERY: Self = Self(18);
+
     /// The dungeon type stored as `value`, or `None` for a location without a dungeon (255) or an unknown value.
     pub fn from_raw(value: u8) -> Option<Self> {
         (usize::from(value) < DUNGEON_TYPE_COUNT).then_some(Self(value))

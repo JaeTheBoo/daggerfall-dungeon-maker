@@ -30,6 +30,7 @@ use crate::arena2::{
     tree_position, Arena2Library, GroundTile, RmbBuildingRecord, RmbData, RmbFlatRecord, RmbModelRecord,
     RmbPart, TextureKey, AUTOMAP_SIDE, NATIVE_ROTATION_UNITS_PER_DEGREE, WORLD_SCALE,
 };
+use crate::building_inside::InsidePart;
 
 /// Most buildings a cell can have (Daggerfall's blocks have room for 32).
 pub const MAX_BUILDINGS: usize = 32;
@@ -456,7 +457,11 @@ impl RmbData {
         self.models.retain(|model| model.model_id != model_id);
         for building in &mut self.buildings {
             for side in [&mut building.exterior, &mut building.interior] {
-                side.models.retain(|model| model.model_id != model_id);
+                let copies: Vec<InsidePart> = (0..side.models.len())
+                    .filter(|&index| side.models[index].model_id == model_id)
+                    .map(InsidePart::Model)
+                    .collect();
+                crate::building_inside::remove_parts(side, &copies);
             }
         }
         count

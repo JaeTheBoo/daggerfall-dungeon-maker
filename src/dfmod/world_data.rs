@@ -408,6 +408,7 @@ fn objects(value: &Value) -> RmbObjects {
                 model_index: int(door, "DoorModelIndex") as u8,
             })
             .collect(),
+        notes: Vec::new(),
     }
 }
 
